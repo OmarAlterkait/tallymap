@@ -1630,15 +1630,14 @@ def _(b):
 
 @case("cuda_math='fast' (opt-in): a different, FMA-contracted kernel; results close to 'approx' and xla", ["auto"])
 def _(b):
-    """the fast mode compiles its own kernel (multiply-adds contracted, the guarded reciprocal 1 / where(|d| < eps,
-    eps, d) a div.approx); its results agree with the default mode
-    and xla to float tolerance, forward and jvp.  The CPU target ignores it (IEEE): there the two modes are equal."""
+    """the fast mode compiles its own kernel (multiply-adds contracted); its results agree with the default mode and
+    xla to float tolerance, forward and jvp.  The CPU target ignores it (IEEE): there the two modes are equal."""
     def item(t, x, key):
         def body(k, c):
             a, v = c
             r = jax.random.uniform(jax.random.fold_in(key, k), (3,), F)
             v = v * F(0.9) + r * x
-            d = r[1] - F(0.5)                                            # a guarded reciprocal (fast division)
+            d = r[1] - F(0.5)                                            # a guarded reciprocal
             inv = F(1) / jnp.where(jnp.abs(d) < F(1e-3), F(1e-3), d)
             return a + jnp.dot(v, r) / (F(1.5) + r[0]) + F(1e-3) * jnp.minimum(jnp.abs(inv), F(1e3)), v
         a, v = lax.fori_loop(0, 8, body, (F(0), jnp.zeros(3, F)))
@@ -1658,58 +1657,10 @@ def _(b):
         ka, kb = artifacts(g({}), xs, keys)[0], artifacts(g(dict(cuda_math="fast")), xs, keys)[0]
         if ka == kb:
             raise Fail("cuda_math='fast' compiled the same kernel as 'approx'")
-        d = tm.diagnostics(g(dict(cuda_math="fast")), xs, keys)["kernels"]
-        srcs = [open(k["source"]).read() for k in d if k.get("source") and os.path.exists(k["source"])]
-        if srcs and not any("sj_div_approx(" in s for s in srcs):
-            raise Fail("the guarded reciprocal did not get the fast division")
         same = all(np.asarray(p).tobytes() == np.asarray(q).tobytes()
                    for p, q in zip(jax.tree_util.tree_leaves(fast.per_item), jax.tree_util.tree_leaves(ref.per_item)))
         return f"close; per-item results bitwise {'equal' if same else 'different'} (FMA rounds differently)"
     return "close (CPU: the mode is ignored)"
-
-
-@case("cuda_math='fast': a guarded divisor overwritten in place by a cond (a destination output) keeps only the "
-      "floor the branches prove: no div.approx by a divisor a branch makes subnormal", ["auto"])
-def _(b):
-    """d = where(|u| < eps, eps, u) has the magnitude floor eps (fast division by it is div.approx); a lax.cond whose
-    branch scales it into the subnormals writes its result into d's storage (destination passing), so d's floor
-    after the cond is the branches' (here none above 2^-126) and the division by it is IEEE.  Control: a branch
-    that keeps the floor (d * 2) keeps the div.approx.  The values agree with 'approx' and xla either way
-    (measured: a 2080 Ti's div.approx divides by these subnormals correctly, round9/recovf 46172698)."""
-    f32 = jnp.float32
-
-    def mk(sc):
-        def item(t, x):
-            u = jnp.stack([x - f32(0.5), x + f32(0.25)])
-            d = jnp.where(jnp.abs(u) < f32(1e-3), f32(1e-3), u)
-            s = d[0] * d[1] + d[0] - d[1]
-            e = jnp.where(x > f32(0.75), f32(2.0 ** -148), f32(2.0 ** -130)) if sc else f32(2)
-            d = lax.cond(x > f32(0.5), lambda d: d * e, lambda d: d, d)
-            q = f32(2.0 ** -30) / d
-            return t.add("Q", 0, s), (q, s)
-        return item
-    x = jnp.linspace(0.0, 1.0, 64).astype(f32)
-    out = {"Q": tm.Sum((1,), f32)}
-    msg = []
-    for sc in (True, False):
-        item = mk(sc)
-        run = lambda bk, **o: np.asarray(V(item, bk, outputs=out, **o)(x).per_item[0])     # noqa: E731
-        ref, fast, xr = run("auto"), run("auto", cuda_math="fast"), run("xla")
-        ok = np.isclose(fast, ref, rtol=1e-4, atol=0) | (fast == ref)
-        if not np.all(ok):
-            k = int(np.flatnonzero(~ok.reshape(-1))[0])
-            raise Fail(f"fast {fast.reshape(-1)[k]!r} vs approx {ref.reshape(-1)[k]!r} (xla {xr.reshape(-1)[k]!r})")
-        close(ref, xr, rtol=1e-6, what="approx vs xla")
-        if GPU:
-            d = tm.diagnostics(lambda a: V(item, "auto", outputs=out, cuda_math="fast")(a).per_item, x)["kernels"]
-            srcs = [open(k["source"]).read() for k in d if k.get("source") and os.path.exists(k["source"])]
-            n = sum(len(re.findall(r"sj_div_approx[(](?!float a)", s)) for s in srcs)
-            if srcs and sc and n:
-                raise Fail(f"{n} div.approx by the cond's destination, which a branch makes subnormal (stale floor)")
-            if srcs and not sc and not n:
-                raise Fail("control: a cond that keeps the floor lost the div.approx (the floor did not flow)")
-            msg.append(f"{'subnormal' if sc else 'kept'}: {n} div.approx")
-    return "values == approx == xla" + ("; " + ", ".join(msg) if msg else "")
 
 
 @case("guarded update: jnp.where(p, x.at[i].set(v), x) as one guarded store == codegen.GUARDED off == xla "

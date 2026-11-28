@@ -207,7 +207,7 @@ class Local(Val):
         self.name, self.shape, self.dtype = name, tuple(shape), np.dtype(dtype)
 
 
-# VALUES vs STORAGES.  A Val object is ONE SSA value: its facts (cval, rng, mlo, origin -- ranges.py) are
+# VALUES vs STORAGES.  A Val object is ONE SSA value: its facts (cval, rng: ranges.py; origin) are
 # attributes of that object, one record per value, and `a is b` means the same value.  A Local's `name` is its
 # STORAGE (a C array), which several values may occupy one after another: a rule that writes into an existing storage
 # (an in-place dynamic_update_slice / scatter, a loop carry, a cond destination) returns a NEW Val over it
@@ -288,20 +288,6 @@ def vrng(v):
     if r is None and isinstance(v, View) and np.dtype(v.src.dtype) == np.dtype(dt):
         r = vrng(v.src)
     return ranges.clip(ranges.full(r, dt), dt)
-
-
-def vml(v):
-    """the magnitude floor of a float value v (|v| >= m > 0 everywhere; ranges.mag_floor), or None."""
-    dt = getattr(v, "dtype", None)
-    if dt is None or isinstance(v, VTally) or not ranges._is_float(dt):
-        return None
-    if v.cval is not None:
-        c = abs(float(np.asarray(v.cval)))
-        return c if np.isfinite(c) and c > 0 else None
-    m = getattr(v, "mlo", None)
-    if m is None and isinstance(v, View) and np.dtype(v.src.dtype) == np.dtype(dt):
-        m = vml(v.src)
-    return m
 
 
 def elem(v, idx):
@@ -868,8 +854,6 @@ class Emitter:
                 if not eqn.primitive.multiple_results:
                     outs = [outs]
                 rr = eqn_ranges(eqn, [vrng(x) for x in ins], [getattr(x, "dtype", None) for x in ins], nested=False)
-                ml = (ranges.mag_floor(eqn.primitive.name, [vml(x) for x in ins], ins, self.same_value)
-                      if self.fast and len(eqn.outvars) == 1 and guard is None else None)
                 ovars = [e2.outvars[0]] if guard is not None else eqn.outvars
                 for v, x, r in zip(ovars, outs, rr):
                     if not is_dropvar(v):
@@ -881,39 +865,10 @@ class Emitter:
                             same = any(x is i for i in ins)
                             if r is not None:
                                 x.rng = ranges.meet(getattr(x, "rng", None), r) if same else r
-                            if ml is not None and not same:
-                                x.mlo = ml
                         env[v] = x
             return [read(a) for a in jaxpr.outvars]
         finally:
             self._scopes.pop()
-
-    def same_value(self, a, b):
-        """are a and b the same value: one object (one SSA value), or two reads of one value at the same elements
-        (jnp indexes d[a] afresh for each use): Views of the SAME source value, or windows of the read-only tables,
-        rendering the same C text.  Equal text alone is not enough: two versions of one storage render the same."""
-        if a is b:
-            return True
-
-        def root(v):
-            while isinstance(v, View):
-                v = v.src
-            return v
-        if (tuple(getattr(a, "shape", ())) != tuple(getattr(b, "shape", ())) or not isinstance(a, (View, Table))
-                or not isinstance(b, (View, Table))):
-            return False
-        ra, rb = root(a), root(b)
-        if not (ra is rb or (isinstance(ra, Table) and isinstance(rb, Table))):
-            return False
-        saved = (self.lines, self.ind, self.uid)
-        try:
-            self.lines = []
-            q = [f"_q{j}" for j in range(len(a.shape))]
-            return elem(a, q) == elem(b, q)
-        except Exception:
-            return False
-        finally:
-            self.lines, self.ind, self.uid = saved
 
     def _guard_text(self, pred, k):
         """the C condition under which a guarded update stores: the select's predicate when the update is its case

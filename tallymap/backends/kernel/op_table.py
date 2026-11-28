@@ -39,7 +39,6 @@ from .codegen import (
     new_version,
     ravel,
     unravel,
-    vml,
     vrng,
 )
 
@@ -123,9 +122,6 @@ def b_mul(em, a, ts, t, p, vals):
 def b_div(em, a, ts, t, p, vals):
     if t in ("sj_c64", "sj_c128"):
         return f"sj_cdiv({a[0]}, {a[1]})"
-    if t == "float" and em.fast and len(vals) == 2 and (vml(vals[1]) or 0) >= ranges.TINY:
-        # cuda_math='fast', a divisor kept away from zero (a guarded direction component / slope): div.approx
-        return f"sj_div_approx({a[0]}, {a[1]})"
     if t == "float":
         return f"SJ_FDIV({a[0]}, {a[1]})"
     if t == "double":
@@ -1444,7 +1440,6 @@ def _set_carry_ranges(vals, pt, rs):
     for v, p_, r in zip(vals, pt, rs):
         if not p_ and not isinstance(v, VTally):
             v.rng = r
-            v.mlo = None
 
 
 def _batched_body(em, w, pred, bc, cars, vals, pt):
@@ -1572,8 +1567,6 @@ def _cond(em, eqn, ins, **p):
             rk = vrng(bd[1][j])
             r = rk if k == 0 else ranges.join(r, rk)
         x.rng = r
-        ms = [vml(bd[1][j]) for bd in bodies]           # the magnitude floor every branch proves (cuda_math='fast')
-        x.mlo = min(ms) if all(ms) else None
     return res
 
 

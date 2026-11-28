@@ -25,6 +25,9 @@ forward and value-and-grad, 3 interleaved rounds): outputs are bit for bit those
 - Kernel backend: float facts (`ranges.float_facts`, `sj_fmaxn` / `sj_fminn`) are gone. Every float `lax.max` /
   `lax.min` is the NaN-propagating `sj_fmax` / `sj_fmin`, also where both operands were proven non-NaN (the facts
   saved a NaN test there). lumen: within +-2 %. This also removes the class of bug fixed in 0.8.0 (facts per SSA value).
+- Kernel backend, GPU, `cuda_math='fast'`: FMA contraction only. The `div.approx` division by a divisor proven at
+  least 2^-126 in magnitude (`ranges.mag_floor`) is gone: division is `approx`'s. lumen: at most 4.6 % (SK), outputs
+  bit for bit those of the old fast mode on all six detectors.
 
 ### Changed
 
