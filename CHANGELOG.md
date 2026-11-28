@@ -6,6 +6,14 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
 ## Unreleased
 
+### Deprecated
+
+- `min_blocks_per_sm` (0.8.0) is removed: a value is ignored with a `DeprecationWarning` at the caller's line (`None`,
+  the old default, is accepted silently), and it raises from 0.10. On lumen's detectors (2080 Ti) the best fixed cap
+  was at most 3.7 % faster than none and the one lumen used (8) was 1.2-2x slower; timing the caps per kernel gained
+  at most 3.7 % and cost up to 175 s on the first call. Every kernel is `__launch_bounds__(block)`, one image per
+  program.
+
 ### Changed
 
 - Kernel backend, the step schedule (without a spawn queue): a warp's lanes take their steps together. A lane whose

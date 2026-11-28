@@ -597,8 +597,10 @@ from it are worth recording, because they are reproducible here:
 - The `__launch_bounds__` minimum-blocks-per-multiprocessor register cap was an option (`cuda_min_blocks`) and is
   gone: re-measured on the toy walk at 4M items on a 2080 Ti, values 0 / 1 / 2 / 4 gave forward 6.22 / 6.25 /
   6.22 / 6.17 ms and a JVP 7.16 / 7.25 / 7.28 / 7.17 ms, i.e. nothing outside rerun noise, which matches the
-  single-digit percentages it was worth when it was added. Block size 64, 128 and 256 are within 1% of each
-  other, which is why that one is fixed too.
+  single-digit percentages it was worth when it was added. It came back in 0.8.0 as `min_blocks_per_sm` and went
+  again in 0.9: on lumen's five detectors the best fixed cap was at most 3.7 % faster than none, lumen's 8 was
+  1.2-2x slower, and choosing the cap by timing gained the same 3.7 % at up to 175 s of first call. Block size 64,
+  128 and 256 are within 1% of each other, which is why that one is fixed too.
 
 ## 8. The maintenance pass
 

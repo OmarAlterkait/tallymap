@@ -14,6 +14,7 @@ import collections
 import dataclasses
 import os
 import sys
+import warnings
 from typing import Any, NamedTuple
 
 import jax
@@ -415,9 +416,6 @@ _OPTS = {                  # the public options; measurement switches are test-o
     "cuda_math": "kernel backend on a CUDA GPU, f32 div/sqrt: 'approx' (default) | 'ieee' | 'fast' (opt-in: also FMA "
                  "contraction and fast division by a divisor kept from zero; statistical) (the CPU: IEEE)",
     "schedule": "kernel backend: 'item' (default: a thread runs whole items) | 'step' (refill per loop step)",
-    "min_blocks_per_sm": "kernel backend on a CUDA GPU: None (default) | N: __launch_bounds__(block, N), registers "
-                         "capped for N resident blocks per SM (may spill; outputs bitwise unchanged; ignored on CPU "
-                         "and xla)",
     "xla_batch_size": "xla backend: items per batch",
     "rev_checkpoints": "reverse mode: checkpoint buffer size C (default 'auto': from the loop state's size)",
     "rev_stats": "reverse through spawn: report the tree adjoint's stats to the host (costs jit's fast path)",
@@ -450,12 +448,6 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
                                   item ends).  'step' needs an item with exactly one top-level while loop and
                                   raises UnsupportedError otherwise; derived kernels (jvp, lanes, an adjoint) use it
                                   wherever they split.  Which is faster depends on the workload: measure.
-               min_blocks_per_sm  cuda: None (default: __launch_bounds__(block) alone) | N (opt-in): the kernel's
-                                  __launch_bounds__(block, N): ptxas caps registers so N blocks fit one SM (more
-                                  resident warps to hide latency; it may spill to local memory).  Register
-                                  allocation does not change arithmetic: outputs are bitwise those of the default.
-                                  Ignored on the CPU target and the xla backend.  Measure: it helps latency-bound
-                                  kernels and can hurt when the spills land in the hot loop.
                xla_batch_size     xla backend: items per batch (default 2^18; bounds its memory).
                rev_checkpoints    reverse mode: states per checkpoint buffer C (default 'auto': 16 for a loop step
                                   of fewer than 1000 equations, else the largest of 4, 8, ..., 64 whose 3C+1
@@ -466,6 +458,8 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
                                   off its C++ fast path.  A failed check makes the gradient NaN either way.
                Any other name raises (there are no private options: measurement switches are test-only module
                constants, e.g. codegen.FILL, _primitive.LANES; negative controls live in the tests).
+               min_blocks_per_sm (removed in 0.9): None is accepted silently; any other value is ignored with a
+               DeprecationWarning (outputs are the default's); it raises from 0.10.
     The returned function takes the mapped/broadcast args, plus optionally n_active=<traced int>: only items
     i < n_active run (fixed capacity N, varying active count: no retrace / recompile).  n_active is the launch's
     item count, not part of the item program: items i >= n_active do not run, so they emit nothing, never count
@@ -487,6 +481,10 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
     there.  It counts the EMITS the launch executed, so a transformation that emits more than once per index (a
     fused jvp also emits into the tangent tally) counts each of them.
     """
+    if "min_blocks_per_sm" in opts:    # before the decorator form returns, so the warning names the caller's line
+        if opts.pop("min_blocks_per_sm") is not None:
+            warnings.warn("tallymap: min_blocks_per_sm was removed in 0.9 and is ignored (no register cap: outputs "
+                          "are unchanged); it raises from 0.10", DeprecationWarning, stacklevel=2)
     if fn is None:
         return lambda f: vmap(f, outputs=outputs, in_axes=in_axes, max_steps=max_steps, spawn=spawn,
                               backend=backend, **opts)
@@ -496,9 +494,6 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
                          + ", ".join(_OPTS))
     if opts.get("schedule", "item") not in ("item", "step"):
         raise ValueError(f"tallymap: schedule must be 'item' or 'step', got {opts['schedule']!r}")
-    mb = opts.get("min_blocks_per_sm")
-    if mb is not None and (isinstance(mb, bool) or not isinstance(mb, (int, np.integer)) or not 1 <= int(mb) <= 32):
-        raise ValueError(f"tallymap: min_blocks_per_sm must be None or an integer in 1..32, got {mb!r}")
     if backend == "cuda":
         raise ValueError("tallymap: backend='cuda' was removed in 0.7: use backend='auto' (the default), which runs "
                          "the compiled kernel on the platform JAX places the computation on (a CUDA GPU or the CPU)")
