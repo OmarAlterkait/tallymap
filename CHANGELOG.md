@@ -14,6 +14,15 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
   at most 3.7 % and cost up to 175 s on the first call. Every kernel is `__launch_bounds__(block)`, one image per
   program.
 
+### Removed
+
+Internal code paths that bought less than ~10 % (2080 Ti; lumen's SK, WCTE, SBND, ANNIE, IWCD and MicroBooNE,
+forward and value-and-grad, 3 interleaved rounds): outputs are bit for bit those of the paths that remain.
+
+- Kernel backend, GPU: small read-only tables (broadcast inputs, hoisted constants) are no longer copied into shared
+  memory per block (`kernel.SHARED_TABLES`); every table is read from global memory. lumen: -1.3 % to +3.2 %.
+  tallymap's `rev_bench` K 1000, P = tab, checkpointed reverse is 1.14x slower without it (K 100: 1.06x).
+
 ### Changed
 
 - Kernel backend, the step schedule (without a spawn queue): a warp's lanes take their steps together. A lane whose
