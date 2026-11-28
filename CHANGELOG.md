@@ -28,6 +28,8 @@ forward and value-and-grad, 3 interleaved rounds): outputs are bit for bit those
 - Kernel backend, GPU, `cuda_math='fast'`: FMA contraction only. The `div.approx` division by a divisor proven at
   least 2^-126 in magnitude (`ranges.mag_floor`) is gone: division is `approx`'s. lumen: at most 4.6 % (SK), outputs
   bit for bit those of the old fast mode on all six detectors.
+- Kernel backend, the step schedule: every array loop carry is updated in place, not only those of at least 64
+  elements (`kernel.STEP_INPLACE_MIN` is gone). lumen: within +-2.2 %.
 
 ### Changed
 

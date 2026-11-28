@@ -298,7 +298,7 @@ def _(b):
 
 
 def zero_step_item(n_arr):
-    """zero-step items (2 of 5), unequal lengths, and a loop carry of n_arr floats (in place from 64 elements)"""
+    """zero-step items (2 of 5), unequal lengths, and a loop carry of n_arr floats (in place)"""
     def item(t, x, key):
         n = jnp.where(bits(key, 0) % 5 < 2, 0, bits(key, 1) % 17).astype(jnp.int32)
 

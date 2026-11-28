@@ -64,11 +64,11 @@ an explicit request. When a kernel's frame is too large to launch, the error nam
 the item schedule ran on an item the step schedule can split, says that `schedule='step'` gives a smaller frame:
 lumen measured item frames 1.4-3x its step frames.
 
-Under the step schedule, a loop carry is normally rebuilt by
-`sj_body` into a temporary and copied back once per step; an ARRAY carry of at least `STEP_INPLACE_MIN` (64)
-elements (a checkpoint buffer, a state history) is instead passed to `sj_body` by mutable reference and, when the
-body's result is that parameter updated in place, it has no temporary and no copy. Smaller carries keep the copy, so
-kernels without a large carry are unchanged.
+Under the step schedule, a scalar loop carry is rebuilt by `sj_body` into a temporary and copied back once per
+step; an ARRAY carry (a checkpoint buffer, a state history, a small vector) is instead passed to `sj_body` by
+mutable reference and, when the body's result is that parameter updated in place, it has no temporary and no copy.
+Until 0.9 only arrays of at least 64 elements went in place; doing it for every array was within +-2.2 % on lumen's
+six detectors (2080 Ti), with the same outputs.
 
 The two schedules were measured on every `benchmarks/vs_jax` problem (forward and gradient, `div` high), as the
 ratio of step-schedule time to item-schedule time (below 1: the step schedule is faster):

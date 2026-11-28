@@ -290,7 +290,6 @@ def _split(cj):
 
 
 BLOCK = 128          # threads per block (measured: 64 / 128 / 256 within 1%)
-STEP_INPLACE_MIN = 64    # step schedule: array loop carries of at least this many elements are updated in place
 PRIV_BYTES = 4096    # shared-memory budget for privatised sum tallies per block
 # the spawn queue's 5 control words (claim / head / pending / occupancy / in flight) each on its own 128-byte line:
 # every idle thread polls two of them, every spawn and pop updates the others, and on one shared line the polls
@@ -467,12 +466,11 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         function("cond", sp["cond"], [(d, x) for d, x, _ in pc + pk])
         decls += "  bool sj_pr;\n"
         cargs = [a for _, _, a in pc + pk if a is not None]
-        # A LARGE array carry (>= STEP_INPLACE_MIN elements: a checkpoint buffer, a state history) is passed to the
-        # body as a mutable reference and updated in place, instead of being rebuilt into n<j> and copied back to
-        # k<j> every step (two full copies per step: for the single-loop adjoint's checkpoint buffer, 2C+1 loop
-        # states, more traffic than the step itself).  Small carries keep the copy (their code is unchanged).
-        ipc = {j for j, x in enumerate(kvals) if em.inplace and isinstance(x, Local) and x.shape != ()
-               and _size(x.shape) >= STEP_INPLACE_MIN}
+        # An array carry (a checkpoint buffer, a state history, a small vector) is passed to the body as a mutable
+        # reference and updated in place, instead of being rebuilt into n<j> and copied back to k<j> every step (two
+        # full copies per step: for the single-loop adjoint's checkpoint buffer, 2C+1 loop states, more traffic than
+        # the step itself).  Scalar carries keep the copy.
+        ipc = {j for j, x in enumerate(kvals) if em.inplace and isinstance(x, Local) and x.shape != ()}
         pkb = [(_decl(f"w{j}", tuple(x.shape), x.dtype, const=False), _val(f"w{j}", tuple(x.shape), x.dtype,
                 x.key_impl), f"k{j}") if j in ipc else q for j, (x, q) in enumerate(zip(kvals, pk_body))]
         for j in ipc:
@@ -758,7 +756,7 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         # step.  A lane that left for a new item on its own split the warp's steps into groups.  sj_warp is every lane of
         # the warp (nothing has diverged at the kernel's entry) and the lanes leave the loop together, so each
         # __all_sync is reached by all of them.  The refills are passes of the ONE loop: as a nested loop, an in-place
-        # array carry (STEP_INPLACE_MIN) was far slower (2080 Ti, 32 steps: 64 floats 0.6 -> 8.5 ms, 512 2.5 -> 157).
+        # array carry was far slower (2080 Ti, 32 steps: 64 floats 0.6 -> 8.5 ms, 512 2.5 -> 157).
         c_cond, c_body, c_post = step_calls
         warp_decl = "  const unsigned sj_warp = __activemask();\n"
         loop_decl = "  bool ready = false, out = false;\n"

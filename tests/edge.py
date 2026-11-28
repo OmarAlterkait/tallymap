@@ -2394,10 +2394,9 @@ def _(b):
     return "; ".join(out)
 
 
-@case("step schedule: a large array loop carry is updated in place (no per-step copy), same result", ["auto"])
+@case("step schedule: an array loop carry is updated in place (no per-step copy), same result", ["auto"])
 def _(b):
-    from tallymap.backends.kernel.kernel import STEP_INPLACE_MIN
-    H = 2 * STEP_INPLACE_MIN
+    H = 128
 
     def item(t, x, key, th):
         def body(c):
