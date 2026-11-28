@@ -79,15 +79,10 @@ template <class T> __device__ __forceinline__ T sj_fmax(T a, T b) {
   return (a > b || a != a) ? a : ((b > a || b != b) ? b : (a == (T)0 ? a + b : a)); }
 template <class T> __device__ __forceinline__ T sj_fmin(T a, T b) {
   return (a < b || a != a) ? a : ((b < a || b != b) ? b : (a == (T)0 ? -(-a - b) : a)); }
-// the same where both operands are proven non-NaN (ranges.float_facts): no NaN test; f32 on the device one FMNMX
-// (fmaxf / fminf break the zero tie the same way)
-template <class T> __device__ __forceinline__ T sj_fmaxn(T a, T b) { return a > b ? a : (b > a ? b : (a == (T)0 ? a + b : a)); }
-template <class T> __device__ __forceinline__ T sj_fminn(T a, T b) { return a < b ? a : (b < a ? b : (a == (T)0 ? -(-a - b) : a)); }
 #ifdef __CUDA_ARCH__
-template <> __device__ __forceinline__ float sj_fmaxn<float>(float a, float b) { return fmaxf(a, b); }
-template <> __device__ __forceinline__ float sj_fminn<float>(float a, float b) { return fminf(a, b); }
-// an unproven f32 pair on the device: the same FMNMX behind ONE unordered test (NaN: the canonical quiet NaN, as XLA:GPU;
-// a select per operand, keeping the NaN operand itself, costs lumen 1.25x: round9/fmaxtie 46777096, bitwise 46777094)
+// f32 on the device: one FMNMX (fmaxf / fminf break the zero tie as XLA does) behind ONE unordered test (NaN: the
+// canonical quiet NaN, as XLA:GPU; a select per operand, keeping the NaN operand itself, costs lumen 1.25x: round9/fmaxtie
+// 46777096, bitwise 46777094)
 template <> __device__ __forceinline__ float sj_fmax<float>(float a, float b) { return (a != a || b != b) ? __int_as_float(0x7fc00000) : fmaxf(a, b); }
 template <> __device__ __forceinline__ float sj_fmin<float>(float a, float b) { return (a != a || b != b) ? __int_as_float(0x7fc00000) : fminf(a, b); }
 #endif

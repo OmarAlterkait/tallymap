@@ -39,7 +39,6 @@ from .codegen import (
     new_version,
     ravel,
     unravel,
-    vff,
     vml,
     vrng,
 )
@@ -142,19 +141,9 @@ def b_rem(em, a, ts, t, p, vals):
     return f"sj_irem({a[0]}, {a[1]})"
 
 
-def _fminmax(op, a, t, vals):
-    """lax.max / min of floats: NaN-propagating sj_fmax / sj_fmin (a signed-zero tie gives +0 / -0, as XLA); where
-    both operands are proven non-NaN (float facts) sj_fmaxn / sj_fminn: no NaN test (f32 on the device one FMNMX,
-    which breaks the zero tie the same way).  Same values."""
-    if len(vals) == 2 and all(getattr(v, "dtype", None) is not None for v in vals):
-        if vff(vals[0])[0] and vff(vals[1])[0]:
-            return f"sj_f{op}n({a[0]}, {a[1]})"
-    return f"sj_f{op}({a[0]}, {a[1]})"
-
-
 def b_max(em, a, ts, t, p, vals):
     if t in ("float", "double"):
-        return _fminmax("max", a, t, vals)
+        return f"sj_fmax({a[0]}, {a[1]})"     # NaN-propagating; a signed-zero tie gives +0, as XLA
     if t == "bool":
         return f"({a[0]} || {a[1]})"
     return f"sj_imax<{t}>({a[0]}, {a[1]})"
@@ -162,7 +151,7 @@ def b_max(em, a, ts, t, p, vals):
 
 def b_min(em, a, ts, t, p, vals):
     if t in ("float", "double"):
-        return _fminmax("min", a, t, vals)
+        return f"sj_fmin({a[0]}, {a[1]})"     # NaN-propagating; a signed-zero tie gives -0, as XLA
     if t == "bool":
         return f"({a[0]} && {a[1]})"
     return f"sj_imin<{t}>({a[0]}, {a[1]})"
@@ -1451,11 +1440,10 @@ def _while(em, eqn, ins, **p):
 
 
 def _set_carry_ranges(vals, pt, rs):
-    """the integer ranges of a loop's carry values (new Vals: _carry_val): rs (None = unknown); no float facts."""
+    """the integer ranges of a loop's carry values (new Vals: _carry_val): rs (None = unknown)."""
     for v, p_, r in zip(vals, pt, rs):
         if not p_ and not isinstance(v, VTally):
             v.rng = r
-            v.ff = None
             v.mlo = None
 
 
@@ -1584,8 +1572,6 @@ def _cond(em, eqn, ins, **p):
             rk = vrng(bd[1][j])
             r = rk if k == 0 else ranges.join(r, rk)
         x.rng = r
-        fs = [vff(bd[1][j]) for bd in bodies]
-        x.ff = (all(f[0] for f in fs), all(f[1] for f in fs))
         ms = [vml(bd[1][j]) for bd in bodies]           # the magnitude floor every branch proves (cuda_math='fast')
         x.mlo = min(ms) if all(ms) else None
     return res

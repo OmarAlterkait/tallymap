@@ -22,6 +22,9 @@ forward and value-and-grad, 3 interleaved rounds): outputs are bit for bit those
 - Kernel backend, GPU: small read-only tables (broadcast inputs, hoisted constants) are no longer copied into shared
   memory per block (`kernel.SHARED_TABLES`); every table is read from global memory. lumen: -1.3 % to +3.2 %.
   tallymap's `rev_bench` K 1000, P = tab, checkpointed reverse is 1.14x slower without it (K 100: 1.06x).
+- Kernel backend: float facts (`ranges.float_facts`, `sj_fmaxn` / `sj_fminn`) are gone. Every float `lax.max` /
+  `lax.min` is the NaN-propagating `sj_fmax` / `sj_fmin`, also where both operands were proven non-NaN (the facts
+  saved a NaN test there). lumen: within +-2 %. This also removes the class of bug fixed in 0.8.0 (facts per SSA value).
 
 ### Changed
 
