@@ -4,7 +4,13 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
-## Unreleased
+## 0.9.0 - 2026-11-29
+
+Tested: the full suite on CPU on every JAX in `TESTED_JAX` (0.6.2, 0.7.2, 0.8.3, 0.9.2, 0.10.2, 0.11.2,
+0.12.0.1), with `--canary` on 0.6.2 and 0.12.0.1; on GPU the full suite with and without `--x64` on JAX 0.6.2 and
+0.12.0.1 (A100; on RTX 2080 Ti JAX 0.12.0.1 and on L40S both JAXs without `--x64` and 0.12.0.1 with it), and
+`tests/ops.py` and `tests/edge.py` on 0.6.2 and 0.12.0.1 (A100, L40S). `benchmarks/perf.py` (2080 Ti, JAX 0.6.2):
+1.00-1.03x the times of main before these changes (4e051ca).
 
 ### Deprecated
 
