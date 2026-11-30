@@ -147,9 +147,32 @@ def _model(output, backend, derivative, S, plat, x64):
     return per, read, held
 
 
-def _total(output, backend, derivative, S, plat, x64):
+def _returned(output, derivative):
+    """bytes per cell of an output as a call returns it: each tally's output (a jvp's tangent of a float one too)
+    and, for a Records output, its one-pass keys and the copy of each integer field a resource limit sets to -1
+    (_api._records_one).  Under jax.vmap's general batching rule (_primitive._batch: one launch per member, in
+    lax.map) every member's returned outputs are stacked: measured 56 B per slot of a 40 B record (two int32 fields)
+    beyond one launch on an A100 (lumen SK, jax 0.6.2, B = 2)."""
+    from ._api import Records
+    b = 0
+    for dt, kind in _tallies(output):
+        b += dt.itemsize * (2 if derivative == "jvp" and _isfloat(dt) else 1)
+    if isinstance(output, Records):
+        b += sum(np.dtype(dt).itemsize for _, dt in output.fields if not _isfloat(np.dtype(dt)))
+    return b
+
+
+def _per_batch(output, derivative, batch):
+    """per-cell bytes of the other batch - 1 members' returned outputs (``_returned``) held beside a launch."""
+    b = int(batch)
+    if b < 1:
+        raise ValueError(f"tallymap: batch must be an int >= 1, got {batch!r}")
+    return (b - 1) * _returned(output, derivative)
+
+
+def _total(output, backend, derivative, S, plat, x64, batch=1):
     per, read, held = _model(output, backend, derivative, S, plat, x64)
-    return per * S + read + held + _LAUNCH[(backend, plat)]
+    return (per + _per_batch(output, derivative, batch)) * S + read + held + _LAUNCH[(backend, plat)]
 
 
 class OutputMemory(NamedTuple):
@@ -175,7 +198,7 @@ def _args(output, backend, derivative, cells, platform, x64, who):
     return d, S, plat, x64
 
 
-def output_memory(output, backend="auto", derivative=None, *, cells=None, platform=None, x64=None):
+def output_memory(output, backend="auto", derivative=None, *, cells=None, platform=None, x64=None, batch=1):
     """Device memory one output of a tallymap.vmap call holds while the call runs, as a slope and a fixed term:
     OutputMemory(per_cell, fixed), the call's peak memory for this output at most per_cell * cells + fixed for every
     cell count up to `cells`.  It covers the output's tallies (and a jvp's tangent tallies, a vjp / grad's output
@@ -196,6 +219,9 @@ def output_memory(output, backend="auto", derivative=None, *, cells=None, platfo
     cells       the largest cell count the bound must hold for (default: the output's own size).
     platform    'gpu' | 'cpu' (default: JAX's default backend); the kernel backend's slope is the same on both.
     x64         jax_enable_x64 (default: the current setting).
+    batch       B members of a jax.vmap of the call that batches an operand the call is not linear in (tallymap's
+                general batching rule: one launch per member, in lax.map): the other B - 1 members' returned outputs
+                (a Records output's fields, keys and integer copies) are held beside the running launch.
 
     Per output: a call's outputs add up (an upper bound; their readouts do not overlap, and the launch's fixed term
     is counted once per output).  NOT included: the items' own memory -- their inputs, per-item results and
@@ -205,20 +231,21 @@ def output_memory(output, backend="auto", derivative=None, *, cells=None, platfo
     48.125 vjp, 44.125 grad (both); xla 87-91 / 94 forward, 173 / 196 jvp (fits to 2^26 / 2^28 cells)."""
     d, S, plat, x64 = _args(output, backend, derivative, cells, platform, x64, "output_memory")
     per, read, held = _model(output, backend, d, S, plat, x64)
+    per += _per_batch(output, d, batch)
     return OutputMemory(float(per), int(math.ceil(read + held + _LAUNCH[(backend, plat)])))
 
 
-def cell_bytes(output, backend="auto", derivative=None, *, cells=None, platform=None, x64=None):
+def cell_bytes(output, backend="auto", derivative=None, *, cells=None, platform=None, x64=None, batch=1):
     """Device memory per cell of one output at `cells` cells (default: its own size), fixed term included:
     output_memory(...).total(cells) / cells.  The arguments as tallymap.output_memory.
 
         tm.cell_bytes(tm.Sum((n,), jnp.float32, fixed_point=True), "xla", "jvp")     # exact sum, xla, under jvp"""
     d, S, plat, x64 = _args(output, backend, derivative, cells, platform, x64, "cell_bytes")
-    return _total(output, backend, d, S, plat, x64) / S
+    return _total(output, backend, d, S, plat, x64, batch) / S
 
 
 
-def call_memory(outputs, backend="auto", derivative=None, *, platform=None, x64=None):
+def call_memory(outputs, backend="auto", derivative=None, *, platform=None, x64=None, batch=1):
     """Device memory, in bytes, that the outputs of ONE tallymap.vmap call hold while it runs: the sum over outputs of
     per_cell * cells (each at its own size: a Sum's shape, a Records capacity) and of the partial rows, plus the
     largest readout (the readouts run one tally at a time) and the launch's fixed buffers once.  outputs: the
@@ -230,7 +257,7 @@ def call_memory(outputs, backend="auto", derivative=None, *, platform=None, x64=
     for o in outs:
         d, S, plat, x64_ = _args(o, backend, derivative, None, platform, x64, "call_memory")
         per, read, held = _model(o, backend, d, S, plat, x64_)
-        tot += per * S + held
+        tot += (per + _per_batch(o, d, batch)) * S + held
         rmax = max(rmax, read)
     plat = _platform(platform)
     return int(math.ceil(tot + rmax + _LAUNCH[(backend, plat)]))
@@ -242,7 +269,7 @@ def _derivative(d):
     return d
 
 
-def max_cells(output, backend="auto", derivative=None, *, memory=None, platform=None, x64=None):
+def max_cells(output, backend="auto", derivative=None, *, memory=None, platform=None, x64=None, batch=1):
     """The largest cell count of one output in a call: 2^31 - 1 on every backend (cells are indexed with int32: a
     larger Sum raises at tallymap.vmap), and with memory= (bytes) also the largest count whose
     output_memory(...).total(count) fits it.  The other arguments as tallymap.output_memory; the output's own size is
@@ -250,7 +277,7 @@ def max_cells(output, backend="auto", derivative=None, *, memory=None, platform=
     d, _, plat, x64 = _args(output, backend, derivative, 1, platform, x64, "max_cells")
     if memory is None:
         return MAX_CELLS
-    tot = lambda S: _total(output, backend, d, S, plat, x64)          # noqa: E731  (non-decreasing in S)
+    tot = lambda S: _total(output, backend, d, S, plat, x64, batch)   # noqa: E731  (non-decreasing in S)
     if tot(1) > memory:
         return 0
     lo, hi = 1, MAX_CELLS

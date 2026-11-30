@@ -4,6 +4,19 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## Unreleased
+
+### Added
+
+- `batch=B` on `tm.output_memory`, `tm.call_memory`, `tm.cell_bytes` and `tm.max_cells`: the memory of a `jax.vmap` of
+  B calls that batches an operand the call is not linear in (the general batching rule: one launch per member, in
+  `lax.map`). The other B - 1 members' returned outputs are held beside the running launch: per cell each output's
+  tallies (a jvp's tangent of a float one too) and, for a Records output, its one-pass keys and the copy of each
+  integer field a resource limit sets to -1. A caller sizing a Records capacity under `jax.vmap` (lumen) no longer
+  copies tallymap's output layout. Measured on an A100 (lumen SK, jax 0.6.2, 2 members, a 40 B record with two int32
+  fields): 56 B per slot beyond one launch, as stated. tests/cellbytes.py checks the bound for Records and exact sums
+  at B = 2 and 4.
+
 ## 0.9.0 - 2026-11-29
 
 Tested: the full suite on CPU on every JAX in `TESTED_JAX` (0.6.2, 0.7.2, 0.8.3, 0.9.2, 0.10.2, 0.11.2,
