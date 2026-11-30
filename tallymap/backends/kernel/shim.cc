@@ -180,17 +180,24 @@ static ffi::Error SjLaunchImpl(cudaStream_t stream, ffi::RemainingArgs args, ffi
       if (r) return ffi::Error(ffi::ErrorCode::kInternal, "sj_main: " + cuerr(r));
       if (flags & 1) { r = d.ModuleGetFunction(&n.prep, n.mod, "sj_prep"); if (r) return ffi::Error(ffi::ErrorCode::kInternal, cuerr(r)); }
       if (flags & 2) { r = d.ModuleGetFunction(&n.post, n.mod, "sj_post"); if (r) return ffi::Error(ffi::ErrorCode::kInternal, cuerr(r)); }
+      // every query is checked: a failed one left sms / occ at 0 and the launch ran a silent 1-block grid
       CUdevice dev;
-      d.CtxGetDevice(&dev);
-      d.DeviceGetAttribute(&n.sms, 16 /*CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT*/, dev);
-      d.Occupancy(&n.occ, n.main, block, 0);
-      if (n.occ < 1) n.occ = 1;
+      auto q = [](CUresult rr, const char* what) {
+        return ffi::Error(ffi::ErrorCode::kInternal, std::string("tallymap: ") + what + ": " + cuerr(rr)); };
+      if ((r = d.CtxGetDevice(&dev))) return q(r, "cuCtxGetDevice");
+      if ((r = d.DeviceGetAttribute(&n.sms, 16 /*CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT*/, dev)))
+        return q(r, "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)");
+      if ((r = d.Occupancy(&n.occ, n.main, block, 0))) return q(r, "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+      if (n.sms < 1) return ffi::Error(ffi::ErrorCode::kInternal, "tallymap: the device reports no multiprocessors");
+      if (n.occ < 1) n.occ = 1;    // (0 with a valid query: the block does not fit at all; the launch then says why)
       if (d.FuncGetAttribute) {
-        d.FuncGetAttribute(&n.regs, 4 /*CU_FUNC_ATTRIBUTE_NUM_REGS*/, n.main);
-        d.FuncGetAttribute(&n.local, 3 /*CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES*/, n.main);
-        d.FuncGetAttribute(&n.shared, 1 /*CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES*/, n.main);
+        if ((r = d.FuncGetAttribute(&n.regs, 4 /*CU_FUNC_ATTRIBUTE_NUM_REGS*/, n.main)) ||
+            (r = d.FuncGetAttribute(&n.local, 3 /*CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES*/, n.main)) ||
+            (r = d.FuncGetAttribute(&n.shared, 1 /*CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES*/, n.main)))
+          return q(r, "cuFuncGetAttribute");
       }
-      d.DeviceGetAttribute(&n.per_sm, 39 /*MAX_THREADS_PER_MULTIPROCESSOR*/, dev);
+      if ((r = d.DeviceGetAttribute(&n.per_sm, 39 /*MAX_THREADS_PER_MULTIPROCESSOR*/, dev)))
+        return q(r, "cuDeviceGetAttribute(MAX_THREADS_PER_MULTIPROCESSOR)");
       n.block = block;
       lt = e.loaded.emplace(ctx, n).first;
     }

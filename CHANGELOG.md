@@ -4,6 +4,30 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## Unreleased
+
+### Fixed
+
+- A `custom_jvp` / `custom_vjp` function whose primal holds a `while_loop` lost its derivative rule: under `jax.grad`,
+  and under `jax.jvp` with `max_steps`, the re-tracer inlined it and differentiated the loop instead (a rule of 3
+  around a loop of derivative 16 gave 16). Such a function is now bound unchanged, as one operation of the item:
+  its rule holds, and `max_steps` does not cap its loops. A tally, spawn or Records claim inside it raises
+  `UnsupportedError`. `tests/edge.py` checks grad and jvp, with and without `max_steps`, inside and outside the
+  item's loop.
+- Kernel backend, GPU: the CUDA driver queries made when a kernel is first loaded (device, SM count, occupancy,
+  function attributes) are checked; a failed one returns an error. Before, it left the SM count or the occupancy
+  at 0 and the kernel ran on a one-block grid, silently and very slowly.
+- The cache key of the FFI shims (cuda and CPU) holds their build flags and the tallymap version: a release that
+  changes only the flags no longer loads a shim built with the old ones. The shims are rebuilt once.
+- Docs: the CPU kernel backend is deterministic only with one thread (`docs/float_semantics.md`,
+  `docs/validation.md`); with several, f32 sums change from run to run as on a GPU (measured: 4 threads, 4 runs, 4
+  results). The README's install line pinned `v0.6.0rc1`.
+
+### Deprecated
+
+- `TALLYMAP_CUDA_CACHE` (the cache's name before 0.7.0) warns with a `DeprecationWarning`; from 0.10 it is ignored.
+  Set `TALLYMAP_CACHE`.
+
 ## 0.9.0 - 2026-11-29
 
 Tested: the full suite on CPU on every JAX in `TESTED_JAX` (0.6.2, 0.7.2, 0.8.3, 0.9.2, 0.10.2, 0.11.2,

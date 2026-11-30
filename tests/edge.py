@@ -2416,6 +2416,50 @@ def _(b):
     return "leak: " + m.split(".")[1][:60] + "...; explicit argument: jvp matches; outer-jit closure runs"
 
 
+@case("custom_jvp / custom_vjp whose primal holds a while loop: the rule holds under grad and jvp, with and "
+      "without max_steps, also inside the item's loop (it was inlined and differentiated through the loop)")
+def _(b):
+    def loop16(a):                                   # a * 2^4 by a while loop
+        return lax.while_loop(lambda c: c[0] < 4, lambda c: (c[0] + 1, c[1] * 2.0), (0, a))[1]
+
+    @jax.custom_jvp
+    def hj(a):
+        return loop16(a)
+
+    @hj.defjvp
+    def _hj(p, tg):
+        return hj(p[0]), 3.0 * tg[0]                 # deliberately NOT the primal's derivative (16)
+
+    @jax.custom_vjp
+    def hv(a):
+        return loop16(a)
+    hv.defvjp(lambda a: (loop16(a), None), lambda _, g: (3.0 * g,))
+
+    def mk(h, inloop):
+        def item(t, x, th):
+            if inloop:                                # inside the item's own while loop
+                def body(c):
+                    k, t = c
+                    return k + 1, t.add("Q", 0, h(th * x))
+                _, t = lax.while_loop(lambda c: c[0] < 2, body, (0, t))
+                return t, None
+            return t.add("Q", 0, h(th * x)), None
+        return item
+    want = 3.0 * float(xs.sum())
+    out = []
+    for nm, h, modes in (("custom_jvp", hj, ("grad", "jvp")), ("custom_vjp", hv, ("grad",))):
+        for inloop in (False, True):
+            for kw in ({}, {"max_steps": 8}):
+                f = V(mk(h, inloop), b, in_axes=(0, None), **kw)
+                loss = lambda q: f(xs, q).outputs["Q"][0]
+                close(loss(TH), 16.0 * TH * xs.sum() * (2 if inloop else 1), what=f"{nm} value")
+                for m in modes:
+                    d = jax.grad(loss)(TH) if m == "grad" else jax.jvp(loss, (TH,), (F(1.0),))[1]
+                    close(d, want * (2 if inloop else 1), what=f"{nm} {m} inloop={inloop} {kw}")
+                out.append(nm)
+    return "rule (3) honoured, not the loop's derivative (16), in %d configurations" % len(out)
+
+
 @case("jnp.linalg.solve / inv inside an item: cuda raises the ordinary UnsupportedError (no rule)", ["auto"])
 def _(b):
     def mk(op):

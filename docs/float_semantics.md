@@ -12,7 +12,11 @@ math modes, schedules and JAX versions.
    size, the item count N and the claim order do not change an item's trajectory on the kernel backend.
 3. **f32 sums agree within float reassociation.**  Sum outputs are accumulated with atomics (cuda) or a scatter-add
    (xla; on a GPU also atomic), so their summation order, and their last bits, change from run to run on a GPU.
-   CPU runs are deterministic.
+   On the CPU the xla backend is deterministic, and so is the kernel backend with ONE thread (`OMP_NUM_THREADS=1`).
+   With several threads the kernel backend's threads claim items dynamically and add into shared bins with atomics,
+   so its f32 sums change from run to run as on a GPU (measured: a 65 536-item f32 `Sum`, 4 threads, 4 runs, 4
+   different results in the last bits; 1 thread or the xla backend, 4 identical runs). Use `fixed_point=True` for
+   sums that must be bitwise reproducible.
 4. **`Sum(fixed_point=True)` is order-independent; for float32 it is exact.**
    - **float32 (the default dtype): the exact sum.**  Every finite f32 is an integer multiple of 2^-149 below
      2^128 (277 bits), so a bin keeps the INTEGER sum of every value emitted into it, and the output is that sum
