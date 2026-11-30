@@ -88,6 +88,7 @@ class Kernel:
             return
         cubin, self.info = C.compile_cubin(self.src, C.device_arch(), MATH_OPTS[math])
         C.check_frame(cubin, p.where, note)      # run-or-raise: over CUDA's per-thread local limit never launches
+        self.frame = max(C.frame_bytes(cubin).values(), default=0)     # per-thread local bytes (_primitive._fit)
         self.kid = C.register_kernel(cubin, note)
 
 

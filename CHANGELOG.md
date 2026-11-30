@@ -6,6 +6,19 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
 ## Unreleased
 
+### Fixed
+
+- Reverse mode on a GPU no longer runs out of the memory outside JAX's pool. A checkpointed loop's buffers are
+  per-thread local memory, which the CUDA driver reserves for every resident thread of the device from what JAX did
+  not preallocate. Before an adjoint whose C is automatic runs on a GPU, its compiled kernel's frame (read from the
+  cubin) times the resident threads is checked against the driver's free memory outside JAX's pool
+  (`tallymap/_device.py`); when it does not fit, the adjoint is derived again with its checkpoint buffers lowered by
+  the overflow, until a kernel fits or C cannot shrink. Nothing is estimated and no constant is added. lumen's SBND
+  gradient on an A100: at `XLA_PYTHON_CLIENT_MEM_FRACTION=0.8` C stays 64; at 0.95 (out of memory before: 5.6 GiB
+  to reserve) it runs at C = 8 (4 families, 6,128 B per thread) or C = 4 (8 families, 6,464 B), bit for bit the
+  gradient at C = 64. A given `rev_checkpoints` is used as given. `tm.diagnostics()` records each loop's bound
+  (`local`).
+
 ### Added
 
 - `batch=B` on `tm.output_memory`, `tm.call_memory`, `tm.cell_bytes` and `tm.max_cells`: the memory of a `jax.vmap` of
