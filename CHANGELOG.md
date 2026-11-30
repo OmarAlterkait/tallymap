@@ -23,6 +23,15 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
   `docs/validation.md`); with several, f32 sums change from run to run as on a GPU (measured: 4 threads, 4 runs, 4
   results). The README's install line pinned `v0.6.0rc1`.
 
+### Removed
+
+- Kernel backend, GPU: small read-only tables (broadcast inputs and hoisted constants up to 2 KB, 4 KB per block)
+  are no longer staged in shared memory at kernel start (`kernel.SHARED_TABLES` / `SHARED_TABLE_MAX`, and the regex
+  rewrite of the generated source that did it). Outputs are bit for bit those of the staged kernels. Measured on an
+  A100 (JAX 0.6.2, 2 interleaved rounds): lumen's seven detectors and NEXT-100, forward (both loops) and value and
+  gradient, 0.94-1.04x; `benchmarks/vs_jax` cells (tm_cuda) and `benchmarks/toy_bench.py` 0.99-1.23x (the toy walk's
+  256-bin table 1.04-1.16x, the shower's gradient 1.23x).
+
 ### Deprecated
 
 - `TALLYMAP_CUDA_CACHE` (the cache's name before 0.7.0) warns with a `DeprecationWarning`; from 0.10 it is ignored.

@@ -101,16 +101,18 @@ deliberate: it is what makes an upgrade a bounded job.
 | `MAX_LANES` | 16 | `_primitive.py` | L40S: `jacrev` of 256 outputs in chunks of 4 / 8 / 16 / 32 / 64 lanes: 229 / 191 / 175 / 176 / 325 ms |
 | `LANES_MAX_LOCAL` | 512 elements | `_primitive.py` | L40S: `jacfwd` lane counts; the toy `jacfwd(grad)` went from 95 ms to 2.3 ms once a 6 KB stack frame was split |
 | `BLOCK` (cuda) | 128 threads | `backends/kernel/kernel.py` | L40S: 64, 128 and 256 within 1% |
-| `PRIV_BYTES` | 4096 bytes per block | `backends/kernel/kernel.py` | 2080 Ti: random walk 7.9 ms against 36.4 and barrier 14.4 against 56.6 (forward, 4M items) with privatisation off |
-| `UNROLL` / `MAX_LOCAL` | 32 / 16384 elements | `backends/kernel/codegen.py` | L40S and 2080 Ti: compile time against local memory |
+| `PRIV_BYTES` | 4096 bytes per block | `backends/kernel/kernel.py` | 2080 Ti: random walk 7.9 ms against 36.4 and barrier 14.4 against 56.6 (forward, 4M items) with privatisation off. A100 (0.9.0): off 1.3-8.4x slower on `vs_jax` and the toy walk; 1024 B loses the toy's jvp (5.5x); 16384 B 0.97-1.14x; lumen within 4 % at 0 |
+| `UNROLL` / `MAX_LOCAL` | 32 / 16384 elements | `backends/kernel/codegen.py` | L40S and 2080 Ti: compile time against local memory. A100 (0.9.0): `UNROLL` 16 or 64 up to 1.19-1.25x slower on the `vs_jax` transport and shower gradients, within 4 % elsewhere and on lumen |
 | `LAZY_GATHER` | 16 elements | `backends/kernel/op_table.py` | L40S and 2080 Ti: at 0 (every gather materialised) LUCiD's forward needs 108,160 B of local memory per thread instead of 68,048 and DTRAX's 255,840 B, and both fail to launch (out of memory) |
-| `rev_checkpoints` default (`T3_MIN_EQNS`, `AUTO_C_SMALL`, `AUTO_CKPT_BYTES`, `LEAN_C`) | 'auto': 16 for a step under 1000 equations, else up to 64 within 64 KiB; 16 at second order | `_reverse.py` | L40S: lumen SK / SBND / ANNIE (306-318 B states) 1.3-1.6x faster at 64; `vs_jax` (8-25 B) 1.5-3x slower at 64 |
-| `SPARSE_MIN` | 32 elements | `_reverse.py` | L40S, toy walk |
-| `MIN_BUCKET` (tree adjoint) | 256 | `_reverse_spawn.py` | L40S |
+| `rev_checkpoints` default (`T3_MIN_EQNS`, `AUTO_C_SMALL`, `AUTO_CKPT_BYTES`, `LEAN_C`) | 'auto': 16 for a step under 1000 equations, else up to 64 within 64 KiB; 16 at second order | `_reverse.py` | L40S: lumen SK / SBND / ANNIE (306-318 B states) 1.3-1.6x faster at 64; `vs_jax` (8-25 B) 1.5-3x slower at 64. A100 (0.9.0): lumen up to 2.55x slower with the cap at 16 and out of local memory at 128; `T3_MIN_EQNS` 20 makes the toy and `vs_jax` gradients 2.0-3.8x slower; `AUTO_C_SMALL` 8 up to 1.33x slower, 32 within 10 % |
+| `SPARSE_MIN` | 32 elements | `_reverse.py` | L40S, toy walk. A100 (0.9.0): sparse cotangents off: the shower gradient 1.25x slower, lumen's WCTE and IWCD gradients fail (out of memory) |
+| `MIN_BUCKET` (tree adjoint) | 256 | `_reverse_spawn.py` | L40S. A100 (0.9.0): 128 or 1024 within 7 % |
+| `MAT_MULTI_CHARS` | 200 characters | `backends/kernel/codegen.py` | GDML kernel source 13.0 to 7.5 MB. A100 (0.9.0): off 1.18x and 100 1.30x slower on the `vs_jax` transport gradient; lumen's warm times within 2 %, first calls within 6 % |
+| spawn queue idle poll | `__nanosleep(200)` | `backends/kernel/kernel.py` | A100 (0.9.0): 20 or 2000 ns within 5 % on the shower |
 | xla `BLOCK` (`xla_batch_size` default) | 2^18 items | `backends/xla.py` | CPU and L40S, memory bound |
 | `EAGER_CACHE` | 64 programs | `_primitive.py` | the eager-call jit cache size |
 
-None was measured on A100 or H200. The CUDA grid is the occupancy-derived persistent grid of the device, not a
+The A100 rows: 2 interleaved rounds, JAX 0.6.2, `benchmarks/vs_jax` cells (tm_cuda, 2^19 items, 2^16 for the shower), `benchmarks/toy_bench.py` and lumen's seven detectors plus NEXT-100 at 2^20 photons. None was measured on H200. The CUDA grid is the occupancy-derived persistent grid of the device, not a
 constant.
 
 ## Caches

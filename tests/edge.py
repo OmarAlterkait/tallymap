@@ -1663,19 +1663,17 @@ def _(b):
     return "close (CPU: the mode is ignored)"
 
 
-@case("staged tables: small broadcast / constant tables read from shared memory == SHARED_TABLES off == xla "
-      "(bitwise)", ["auto"])
+@case("small tables: broadcast / closed-over constant / bool / odd-byte tables and a 16 KB one, gathered == xla",
+      ["auto"])
 def _(b):
-    """kernel._stage_tables: small tables (a broadcast f32 input, a closed-over int32 constant, a bool table, an odd
-    byte count) are copied into shared memory per block and read there; a table over SHARED_TABLE_MAX stays global.
-    Arms: kernel.SHARED_TABLES = 0 (the cubins must differ) and xla; gathers and integer arithmetic are exact."""
-    import importlib
-    KM = importlib.import_module("tallymap.backends.kernel.kernel")
+    """reads of small tables (a broadcast f32 input, a closed-over int32 constant, a bool table, a 7-byte uint8 table)
+    and of a 16 KB one; gathers and integer arithmetic are exact.  (Until 0.9.0 the small ones were staged in shared
+    memory; that was removed for measuring under ~25 %.)"""
     ftab = jnp.arange(37).astype(F) * F(0.75) - F(4.0)            # broadcast input (in_axes None)
     ctab = jnp.asarray((np.arange(50, dtype=np.int32) * 13) % 29 - 7)        # a closed-over constant
     btab = jnp.asarray(np.arange(19) % 3 == 0)                                # bool
     u8t = jnp.asarray((np.arange(7) * 37 % 251).astype(np.uint8))             # 7 bytes: not a multiple of 4
-    big = jnp.asarray(np.arange(4096, dtype=np.int32) * 3)                    # 16 KB: stays in global memory
+    big = jnp.asarray(np.arange(4096, dtype=np.int32) * 3)                    # 16 KB
 
     def item(t, x, key, tab):
         def body(k, acc):
@@ -1688,18 +1686,8 @@ def _(b):
         return t, acc
     ii = jnp.arange(N, dtype=jnp.int32) % 23
     run = lambda bk: V(item, bk, in_axes=(0, 0, None))(ii, keys, ftab)
-    g = lambda a, k, tb: V(item, "auto", in_axes=(0, 0, None))(a, k, tb).per_item
-    if GPU:                                  # (the CPU target stages nothing: the host has no per-block memory)
-        assert_arms_differ(g, g, ii, keys, ftab, patch_b=(KM, dict(SHARED_TABLES=0)))   # instrument: staged
-    on = run("auto")
-    with patched(KM, SHARED_TABLES=0):
-        off = run("auto")
-    xl = run("xla")
-    for a, c in zip(jax.tree_util.tree_leaves(on), jax.tree_util.tree_leaves(off)):
-        if np.asarray(a).tobytes() != np.asarray(c).tobytes():
-            raise Fail("the staged-table result differs (bits) from the global-table result")
-    close(on, xl, what="vs xla")
-    return "bitwise equal to the unstaged cubin (which differs); == xla"
+    close(run("auto"), run("xla"), what="vs xla")
+    return "== xla"
 
 
 @case("guarded update: jnp.where(p, x.at[i].set(v), x) as one guarded store == codegen.GUARDED off == xla "
