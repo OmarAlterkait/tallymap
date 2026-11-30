@@ -209,8 +209,10 @@ def _(b):
             if not m["peak"] and m["compiled"] is not None:
                 hi = m["compiled"]
             rows.append(f"{kind}/B{B}: api {om.total(S) / S:.1f} meas {hi / S:.1f}")
-            # the bound holds, and its slope is tight as the single call's (B - 1 members' outputs past one launch)
-            if not (hi <= om.total(S) + SLACK and om.per_cell * S <= LOOSE.get((b, kind), MARGIN) * hi + SLACK):
+            # the bound holds; on a GPU its slope is tight as the single call's (B - 1 members' outputs past one
+            # launch; the CPU's high-water mark does not see the stacked members' pages until they are written)
+            tight = not GPU or om.per_cell * S <= LOOSE.get((b, kind), MARGIN) * hi + SLACK
+            if not (hi <= om.total(S) + SLACK and tight):
                 bad.append(rows[-1])
     print("   ", "; ".join(rows), flush=True)
     if bad:
