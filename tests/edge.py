@@ -1534,53 +1534,12 @@ def _(b):
     return "bitwise equal to the ranges-off cubin (which differs); integers == xla"
 
 
-@case("float facts: min / max of proven non-NaN operands (no NaN test; FMNMX without a zero tie) == facts off "
-      "(bitwise) == xla", ["auto"])
-def _(b):
-    """ranges.float_facts: operands from integer conversions, literals, the NaN guard where(x != x, c, x), selects
-    and min / max chains lose sj_fmax's NaN test (and are one FMNMX where the -0 / +0 tie cannot occur); operands
-    that may be NaN (a table with NaN, inf, -0) keep it.  Arms: ranges.ENABLE = False (the cubins must differ) and
-    xla, bitwise (min / max / select / convert are exact)."""
-    sp = jnp.array([0.0, -0.0, np.nan, np.inf, -np.inf, 1.5, -2.5, 3.0], F)
-
-    def item(t, x, key):
-        u = sp[(bits(key, 0) % 8).astype(jnp.int32)]                       # may be NaN / inf / -0
-        xi = (x % 7 - 3).astype(F)                                         # integer -> float: non-NaN
-        g = jnp.where(u != u, F(0.25), u)                                  # NaN guard: non-NaN
-        a = jnp.maximum(xi, F(0))                                          # literal +0 second: tie possible
-        c = jnp.maximum(F(0), xi)                                          # literal +0 first: FMNMX
-        d = jnp.minimum(jnp.maximum(g, F(-1)), F(2))                       # clamp of a guarded value
-        e = jnp.maximum(u, xi)                                             # may be NaN: sj_fmax
-        f = jnp.minimum(jnp.where(x > 3, xi, F(-0.0)), g)                  # select of non-NaN values
-        t = t.add("Q", (x % NB).astype(jnp.int32), F(1))
-        return t, (a, c, d, e, f, jnp.maximum(-xi, F(-0.0)))
-    ii = jnp.arange(N, dtype=jnp.int32) % 17
-    from tallymap.backends.kernel import ranges as RG
-    run = lambda bk: V(item, bk)(ii, keys)
-    g_ = lambda a, k: V(item, "auto")(a, k).per_item[0]
-    assert_arms_differ(g_, g_, ii, keys, patch_b=(RG, dict(ENABLE=False)))   # instrument: the facts fired
-    rs = [run("auto")]
-    with patched(RG, ENABLE=False):
-        rs.append(run("auto"))
-    rs.append(run("xla"))
-    for a, c in zip(jax.tree_util.tree_leaves(rs[0]), jax.tree_util.tree_leaves(rs[1])):
-        if np.asarray(a).tobytes() != np.asarray(c).tobytes():
-            raise Fail("a min / max result differs (bits) from the facts-off cuda result")
-    for a, c in zip(jax.tree_util.tree_leaves(rs[0]), jax.tree_util.tree_leaves(rs[2])):
-        a, c = np.asarray(a), np.asarray(c)
-        if not (np.array_equal(a, c, equal_nan=a.dtype.kind == "f") and np.array_equal(np.signbit(a), np.signbit(c))
-                if a.dtype.kind == "f" else np.array_equal(a, c)):
-            raise Fail("a min / max result differs from xla (value, NaN or zero sign)")
-    return "bits equal to the facts-off cubin (which differs); values, NaN and zero signs equal to xla"
-
-
 def _ssa_variants(th):
-    """value facts across an in-place write: in each, p = a NaN test of the per-item array a (computed into its own
-    array), then a is updated IN PLACE (a is dead after it) to a2 with a NaN in it, then the NaN guard pattern is
-    applied to p and a2 -- which is NOT a guard of a2 (p tested the old a), so the NaN must survive the max.  A fact
-    keyed on the storage instead of the value claims a2's select non-NaN and the max drops the NaN (1 instead of
-    NaN).  The in-place writers: dynamic_update_slice / scatter, a cond destination, a while carry (nested: an item's
-    single top-level while runs as step functions)."""
+    """NaN across an in-place write: in each, p = a NaN test of the per-item array a (computed into its own array),
+    then a is updated IN PLACE (a is dead after it) to a2 with a NaN in it, then the NaN guard pattern is applied to
+    p and a2 -- which is NOT a guard of a2 (p tested the old a), so the NaN must survive the max.  The in-place
+    writers: dynamic_update_slice / scatter, a cond destination, a while carry (nested: an item's single top-level
+    while runs as step functions)."""
     nan = F(np.nan)
     arr = lambda x: jnp.sin(x * th[0] * jnp.arange(1, 9, dtype=F)) + x * th[1]     # 8 elements: its own array
 
@@ -1614,13 +1573,12 @@ def _ssa_variants(th):
     return {"dus": dus, "scatter": scatter, "cond destination": cond, "while carry": carry}
 
 
-@case("float facts: a max / min over an EMPTY axis is -inf / +inf, not finite (their sum is NaN) == jax",
+@case("a max / min over an EMPTY axis is -inf / +inf (their sum is NaN) == jax",
       ["auto", "xla"])
 def _(b):
-    """ranges.float_facts passes a reduction's facts through from its operand; an empty reduce_max is -inf and an
-    empty reduce_min +inf, so a finite operand (here an integer conversion) does not make them finite.  Then
-    finite + finite is NOT proven non-NaN, and maximum(xi, max + min) must give NaN as jax does.  Variants: a
-    whole empty array (scalar result) and an empty trailing axis of a (3, 0) array (per-row results)."""
+    """an empty reduce_max is -inf and an empty reduce_min +inf, also of a finite operand (here an integer
+    conversion), so maximum(xi, max + min) must give NaN as jax does.  Variants: a whole empty array (scalar result)
+    and an empty trailing axis of a (3, 0) array (per-row results)."""
     xs = jnp.linspace(0.1, 1.0, N).astype(F)
 
     def whole(x):
@@ -1645,12 +1603,11 @@ def _(b):
     return "== jax.vmap (NaN everywhere, as jax)"
 
 
-@case("facts per SSA value: a NaN guard on a value updated in place since is no guard (dus, scatter, cond dest, "
-      "while carry) == jax", ["auto", "xla"])
+@case("NaN through an in-place write: a NaN guard on a value updated in place since is no guard (dus, scatter, "
+      "cond dest, while carry) == jax", ["auto", "xla"])
 def _(b):
-    """float facts (ranges.float_facts) must be facts about a VALUE.  Each variant (_ssa_variants) tests the old
-    contents of an array, updates the array in place with a NaN and applies the guard pattern to the new value:
-    nothing proves it non-NaN, so maximum(1, .) must give NaN where plain JAX does.  Default options."""
+    """Each variant (_ssa_variants) tests the old contents of an array, updates the array in place with a NaN and
+    applies the guard pattern to the new value: maximum(1, .) must give NaN where plain JAX does.  Default options."""
     xs = jnp.linspace(0.1, 1.0, N).astype(F)
     th = jnp.array([0.9, 1.3], F)
     bad = []
@@ -1673,15 +1630,14 @@ def _(b):
 
 @case("cuda_math='fast' (opt-in): a different, FMA-contracted kernel; results close to 'approx' and xla", ["auto"])
 def _(b):
-    """the fast mode compiles its own kernel (multiply-adds contracted, the guarded reciprocal 1 / where(|d| < eps,
-    eps, d) a div.approx); its results agree with the default mode
-    and xla to float tolerance, forward and jvp.  The CPU target ignores it (IEEE): there the two modes are equal."""
+    """the fast mode compiles its own kernel (multiply-adds contracted); its results agree with the default mode and
+    xla to float tolerance, forward and jvp.  The CPU target ignores it (IEEE): there the two modes are equal."""
     def item(t, x, key):
         def body(k, c):
             a, v = c
             r = jax.random.uniform(jax.random.fold_in(key, k), (3,), F)
             v = v * F(0.9) + r * x
-            d = r[1] - F(0.5)                                            # a guarded reciprocal (fast division)
+            d = r[1] - F(0.5)                                            # a guarded reciprocal
             inv = F(1) / jnp.where(jnp.abs(d) < F(1e-3), F(1e-3), d)
             return a + jnp.dot(v, r) / (F(1.5) + r[0]) + F(1e-3) * jnp.minimum(jnp.abs(inv), F(1e3)), v
         a, v = lax.fori_loop(0, 8, body, (F(0), jnp.zeros(3, F)))
@@ -1701,91 +1657,10 @@ def _(b):
         ka, kb = artifacts(g({}), xs, keys)[0], artifacts(g(dict(cuda_math="fast")), xs, keys)[0]
         if ka == kb:
             raise Fail("cuda_math='fast' compiled the same kernel as 'approx'")
-        d = tm.diagnostics(g(dict(cuda_math="fast")), xs, keys)["kernels"]
-        srcs = [open(k["source"]).read() for k in d if k.get("source") and os.path.exists(k["source"])]
-        if srcs and not any("sj_div_approx(" in s for s in srcs):
-            raise Fail("the guarded reciprocal did not get the fast division")
         same = all(np.asarray(p).tobytes() == np.asarray(q).tobytes()
                    for p, q in zip(jax.tree_util.tree_leaves(fast.per_item), jax.tree_util.tree_leaves(ref.per_item)))
         return f"close; per-item results bitwise {'equal' if same else 'different'} (FMA rounds differently)"
     return "close (CPU: the mode is ignored)"
-
-
-@case("cuda_math='fast': a guarded divisor overwritten in place by a cond (a destination output) keeps only the "
-      "floor the branches prove: no div.approx by a divisor a branch makes subnormal", ["auto"])
-def _(b):
-    """d = where(|u| < eps, eps, u) has the magnitude floor eps (fast division by it is div.approx); a lax.cond whose
-    branch scales it into the subnormals writes its result into d's storage (destination passing), so d's floor
-    after the cond is the branches' (here none above 2^-126) and the division by it is IEEE.  Control: a branch
-    that keeps the floor (d * 2) keeps the div.approx.  The values agree with 'approx' and xla either way
-    (measured: a 2080 Ti's div.approx divides by these subnormals correctly, round9/recovf 46172698)."""
-    f32 = jnp.float32
-
-    def mk(sc):
-        def item(t, x):
-            u = jnp.stack([x - f32(0.5), x + f32(0.25)])
-            d = jnp.where(jnp.abs(u) < f32(1e-3), f32(1e-3), u)
-            s = d[0] * d[1] + d[0] - d[1]
-            e = jnp.where(x > f32(0.75), f32(2.0 ** -148), f32(2.0 ** -130)) if sc else f32(2)
-            d = lax.cond(x > f32(0.5), lambda d: d * e, lambda d: d, d)
-            q = f32(2.0 ** -30) / d
-            return t.add("Q", 0, s), (q, s)
-        return item
-    x = jnp.linspace(0.0, 1.0, 64).astype(f32)
-    out = {"Q": tm.Sum((1,), f32)}
-    msg = []
-    for sc in (True, False):
-        item = mk(sc)
-        run = lambda bk, **o: np.asarray(V(item, bk, outputs=out, **o)(x).per_item[0])     # noqa: E731
-        ref, fast, xr = run("auto"), run("auto", cuda_math="fast"), run("xla")
-        ok = np.isclose(fast, ref, rtol=1e-4, atol=0) | (fast == ref)
-        if not np.all(ok):
-            k = int(np.flatnonzero(~ok.reshape(-1))[0])
-            raise Fail(f"fast {fast.reshape(-1)[k]!r} vs approx {ref.reshape(-1)[k]!r} (xla {xr.reshape(-1)[k]!r})")
-        close(ref, xr, rtol=1e-6, what="approx vs xla")
-        if GPU:
-            d = tm.diagnostics(lambda a: V(item, "auto", outputs=out, cuda_math="fast")(a).per_item, x)["kernels"]
-            srcs = [open(k["source"]).read() for k in d if k.get("source") and os.path.exists(k["source"])]
-            n = sum(len(re.findall(r"sj_div_approx[(](?!float a)", s)) for s in srcs)
-            if srcs and sc and n:
-                raise Fail(f"{n} div.approx by the cond's destination, which a branch makes subnormal (stale floor)")
-            if srcs and not sc and not n:
-                raise Fail("control: a cond that keeps the floor lost the div.approx (the floor did not flow)")
-            msg.append(f"{'subnormal' if sc else 'kept'}: {n} div.approx")
-    return "values == approx == xla" + ("; " + ", ".join(msg) if msg else "")
-
-
-@case("float facts: max / min of a proven non-NaN +0 / -0 pair, both operand orders (the FMNMX zero tie) == xla "
-      "(value and sign)", ["auto"])
-def _(b):
-    """sj_fmaxn / sj_fminn (fmaxf / fminf on the device: one FMNMX) must give max(+0, -0) = max(-0, +0) = +0 and
-    min = -0 in either order, as XLA does.  The operands are xi * 0 for integer-valued xi (non-NaN by the facts:
-    finite * finite), so the zero sign follows xi's sign."""
-    f32 = jnp.float32
-
-    def item(t, x):
-        xi = (x % 7 - 3).astype(f32)
-        a = xi * f32(0)                     # -0 for xi < 0, +0 otherwise
-        c = -a
-        r = (jnp.maximum(a, c), jnp.maximum(c, a), jnp.minimum(a, c), jnp.minimum(c, a), jnp.maximum(a, a),
-             jnp.minimum(c, c))
-        return t.add("Q", 0, f32(1)), r
-    ii = jnp.arange(64, dtype=jnp.int32)
-    out = {"Q": tm.Sum((1,), f32)}
-    ra, rx = V(item, "auto", outputs=out)(ii).per_item, V(item, "xla", outputs=out)(ii).per_item
-    for j, (p, q) in enumerate(zip(ra, rx)):
-        p, q = np.asarray(p), np.asarray(q)
-        if not (np.array_equal(p, q) and np.array_equal(np.signbit(p), np.signbit(q))):
-            raise Fail(f"result {j}: signs {np.signbit(p)[:8].astype(int)} vs xla {np.signbit(q)[:8].astype(int)}")
-    nsrc = ""
-    if GPU:
-        d = tm.diagnostics(lambda a: V(item, "auto", outputs=out)(a).per_item, ii)["kernels"]
-        srcs = [open(k["source"]).read() for k in d if k.get("source") and os.path.exists(k["source"])]
-        n = sum(len(re.findall(r"sj_f(?:max|min)n\((?!T a)", s)) for s in srcs)     # (calls, not the prelude)
-        if srcs and n == 0:
-            raise Fail("no sj_fmaxn / sj_fminn in the kernel source: the facts did not fire (test is vacuous)")
-        nsrc = f"; {n} sj_fmaxn/sj_fminn calls"
-    return f"zero ties equal to xla on {jax.devices()[0].device_kind}" + nsrc
 
 
 @case("staged tables: small broadcast / constant tables read from shared memory == SHARED_TABLES off == xla "
@@ -2363,8 +2238,8 @@ def _(b):
     return "x64 off == on" + (" == kernel" if "auto" in BACKENDS else "") + ": " + ", ".join(done)
 
 
-@case("signed-zero ties and NaN of lax.max / lax.min (f32; f64 under x64), operands unknown or proven non-NaN: bitwise "
-      "XLA's own jnp.maximum / jnp.minimum (+0 for max(-0, +0), -0 for min(+0, -0), NaN propagates)")
+@case("signed-zero ties and NaN of lax.max / lax.min (f32; f64 under x64), operands with or without a NaN guard: "
+      "bitwise XLA's own jnp.maximum / jnp.minimum (+0 for max(-0, +0), -0 for min(+0, -0), NaN propagates)")
 def _(b):
     done = []
     for dt in [jnp.float32] + ([jnp.float64] if jax.config.jax_enable_x64 else []):
@@ -2372,7 +2247,7 @@ def _(b):
         c = np.array([0.0, -0.0, -0.0, 0.0, 1.0, np.nan, np.nan, 2.0, 3.0], dt)
 
         def ops(x, y, dt=dt):
-            gx, gy = jnp.where(x != x, dt(0), x), jnp.where(y != y, dt(0), y)     # NaN guards: proven non-NaN
+            gx, gy = jnp.where(x != x, dt(0), x), jnp.where(y != y, dt(0), y)     # NaN guards
             return (jnp.maximum(x, y), jnp.minimum(x, y), jnp.maximum(gx, gy), jnp.minimum(gx, gy),
                     jnp.maximum(gx, dt(-0.0)), jnp.minimum(dt(0.0), gy), jnp.maximum(dt(-0.0), gy))
         got = tm.vmap(lambda t, x, y: (t.add("Q", 0, dt(1)), ops(x, y)), outputs={"Q": tm.Sum((1,), dt)},
@@ -2558,10 +2433,9 @@ def _(b):
     return "; ".join(out)
 
 
-@case("step schedule: a large array loop carry is updated in place (no per-step copy), same result", ["auto"])
+@case("step schedule: an array loop carry is updated in place (no per-step copy), same result", ["auto"])
 def _(b):
-    from tallymap.backends.kernel.kernel import STEP_INPLACE_MIN
-    H = 2 * STEP_INPLACE_MIN
+    H = 128
 
     def item(t, x, key, th):
         def body(c):

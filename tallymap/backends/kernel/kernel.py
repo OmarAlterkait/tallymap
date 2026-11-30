@@ -67,9 +67,6 @@ __device__ __forceinline__ float sj_rsqrt_approx(float b) { float r; asm("rsqrt.
 #define SJ_FSQRT(x) sj_sqrt_approx(x)
 #define SJ_FRSQRT(x) sj_rsqrt_approx(x)
 #endif
-#ifdef TALLYMAP_FAST             // cuda_math='fast': division by a divisor proven away from zero (op_table.b_div)
-__device__ __forceinline__ float sj_div_approx(float a, float b) { float r; asm("div.approx.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-#endif
 
 template <class T> __device__ __forceinline__ T sj_ld(const T* p) { return __ldg(p); }
 template <> __device__ __forceinline__ bool sj_ld<bool>(const bool* p) { return __ldg((const u8*)p) != 0; }
@@ -81,15 +78,10 @@ template <class T> __device__ __forceinline__ T sj_fmax(T a, T b) {
   return (a > b || a != a) ? a : ((b > a || b != b) ? b : (a == (T)0 ? a + b : a)); }
 template <class T> __device__ __forceinline__ T sj_fmin(T a, T b) {
   return (a < b || a != a) ? a : ((b < a || b != b) ? b : (a == (T)0 ? -(-a - b) : a)); }
-// the same where both operands are proven non-NaN (ranges.float_facts): no NaN test; f32 on the device one FMNMX
-// (fmaxf / fminf break the zero tie the same way)
-template <class T> __device__ __forceinline__ T sj_fmaxn(T a, T b) { return a > b ? a : (b > a ? b : (a == (T)0 ? a + b : a)); }
-template <class T> __device__ __forceinline__ T sj_fminn(T a, T b) { return a < b ? a : (b < a ? b : (a == (T)0 ? -(-a - b) : a)); }
 #ifdef __CUDA_ARCH__
-template <> __device__ __forceinline__ float sj_fmaxn<float>(float a, float b) { return fmaxf(a, b); }
-template <> __device__ __forceinline__ float sj_fminn<float>(float a, float b) { return fminf(a, b); }
-// an unproven f32 pair on the device: the same FMNMX behind ONE unordered test (NaN: the canonical quiet NaN, as XLA:GPU;
-// a select per operand, keeping the NaN operand itself, costs lumen 1.25x: round9/fmaxtie 46777096, bitwise 46777094)
+// f32 on the device: one FMNMX (fmaxf / fminf break the zero tie as XLA does) behind ONE unordered test (NaN: the
+// canonical quiet NaN, as XLA:GPU; a select per operand, keeping the NaN operand itself, costs lumen 1.25x: round9/fmaxtie
+// 46777096, bitwise 46777094)
 template <> __device__ __forceinline__ float sj_fmax<float>(float a, float b) { return (a != a || b != b) ? __int_as_float(0x7fc00000) : fmaxf(a, b); }
 template <> __device__ __forceinline__ float sj_fmin<float>(float a, float b) { return (a != a || b != b) ? __int_as_float(0x7fc00000) : fminf(a, b); }
 #endif
@@ -300,7 +292,6 @@ def _split(cj):
 
 
 BLOCK = 128          # threads per block (measured: 64 / 128 / 256 within 1%)
-STEP_INPLACE_MIN = 64    # step schedule: array loop carries of at least this many elements are updated in place
 PRIV_BYTES = 4096    # shared-memory budget for privatised sum tallies per block
 # Small read-only tables (broadcast inputs and hoisted constants) copied into shared memory once per block at kernel
 # start (kernel._stage_tables): their loads become LDS at a constant address instead of LDG through a pointer read
@@ -377,12 +368,11 @@ def _stage_tables(fdefs, tables, budget=None, tmax=None):
     return decl, copy
 
 
-def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda", fast=False, min_blocks=None):
+def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda", fast=False):
     """-> (CUDA source, Layout).  p: tallymap._api.ItemProgram.  Its jaxpr is first rewritten into the
     canonical primitives (canon.py).  schedule: 'item' (one whole item per thread at a time) | 'step' (the step
     schedule wherever the program splits, else 'item'; strict: raise when it does not split).  Layout.mode is the
-    schedule that ran; Layout.splittable says whether the program splits (error hints).  min_blocks: the main
-    kernel's __launch_bounds__ minimum resident blocks per SM (None: the block size alone, the default source)."""
+    schedule that ran; Layout.splittable says whether the program splits (error hints)."""
     import dataclasses
 
     from .canon import canonical
@@ -533,12 +523,11 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         function("cond", sp["cond"], [(d, x) for d, x, _ in pc + pk])
         decls += "  bool sj_pr;\n"
         cargs = [a for _, _, a in pc + pk if a is not None]
-        # A LARGE array carry (>= STEP_INPLACE_MIN elements: a checkpoint buffer, a state history) is passed to the
-        # body as a mutable reference and updated in place, instead of being rebuilt into n<j> and copied back to
-        # k<j> every step (two full copies per step: for the single-loop adjoint's checkpoint buffer, 2C+1 loop
-        # states, more traffic than the step itself).  Small carries keep the copy (their code is unchanged).
-        ipc = {j for j, x in enumerate(kvals) if em.inplace and isinstance(x, Local) and x.shape != ()
-               and _size(x.shape) >= STEP_INPLACE_MIN}
+        # An array carry (a checkpoint buffer, a state history, a small vector) is passed to the body as a mutable
+        # reference and updated in place, instead of being rebuilt into n<j> and copied back to k<j> every step (two
+        # full copies per step: for the single-loop adjoint's checkpoint buffer, 2C+1 loop states, more traffic than
+        # the step itself).  Scalar carries keep the copy.
+        ipc = {j for j, x in enumerate(kvals) if em.inplace and isinstance(x, Local) and x.shape != ()}
         pkb = [(_decl(f"w{j}", tuple(x.shape), x.dtype, const=False), _val(f"w{j}", tuple(x.shape), x.dtype,
                 x.key_impl), f"k{j}") if j in ipc else q for j, (x, q) in enumerate(zip(kvals, pk_body))]
         for j in ipc:
@@ -729,8 +718,6 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         (f"        (({ctype(dt)}*)P.p[{L.r_ys[j]}])[t] = y{j};" if sh == () else
          f"        for (int e = 0; e < {_size(sh)}; ++e) (({ctype(dt)}*)P.p[{L.r_ys[j]}])[t * {_size(sh)} + e] = y{j}[e];")
         for j, (sh, dt, _) in enumerate(yav))
-    # min_blocks_per_sm (opt-in): ptxas caps registers so that many blocks fit one SM (it may spill to local memory)
-    lb = f"__launch_bounds__({block})" if min_blocks is None else f"__launch_bounds__({block}, {int(min_blocks)})"
     # ONE item per claim, warp-aggregated: the needy lanes of a warp take one contiguous run between them, so
     # the counter sees one atomic per warp instead of one per lane.  Claiming a RUN of items per lane was
     # measured and removed: it leaves the last claims holding several items each, which is a tail the other
@@ -839,7 +826,7 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         # step.  A lane that left for a new item on its own split the warp's steps into groups.  sj_warp is every lane of
         # the warp (nothing has diverged at the kernel's entry) and the lanes leave the loop together, so each
         # __all_sync is reached by all of them.  The refills are passes of the ONE loop: as a nested loop, an in-place
-        # array carry (STEP_INPLACE_MIN) was far slower (2080 Ti, 32 steps: 64 floats 0.6 -> 8.5 ms, 512 2.5 -> 157).
+        # array carry was far slower (2080 Ti, 32 steps: 64 floats 0.6 -> 8.5 ms, 512 2.5 -> 157).
         c_cond, c_body, c_post = step_calls
         warp_decl = "  const unsigned sj_warp = __activemask();\n"
         loop_decl = "  bool ready = false, out = false;\n"
@@ -874,7 +861,7 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
     if (ready) {{ {c_body} ready = false; }}
   }}"""
     main = f"""
-extern "C" __global__ void {lb} sj_main(const SjParams P, const i64 n_items) {{
+extern "C" __global__ void __launch_bounds__({block}) sj_main(const SjParams P, const i64 n_items) {{
 {warp_decl}  u64* const sj_ctr = (u64*)P.p[{L.r_ctr}];
   const int lane = threadIdx.x & 31;
 {chr(10).join(acc_decl)}
