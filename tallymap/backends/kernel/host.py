@@ -337,9 +337,12 @@ def shim():
         src = os.path.join(HERE, "host_shim.cc")
         inc = jax.ffi.include_dir()
         cxx = C.host_cxx()
+        flags = [str(cxx), "-O2", "-std=c++17", "-shared", "-fPIC", "-w", "-fopenmp", f"-I{inc}"]
+        # (the key holds the build flags and the tallymap version: a release that changes only the flags
+        # must not load a shim built with the old ones)
         with open(src) as f:
-            parts = [f.read(), inc, jax.__version__, getattr(jaxlib, "__version__", "?"),
-                     os.path.realpath(jaxlib.__file__), compiler_identity(),
+            parts = [f.read(), " ".join(flags), C._versions(), inc, jax.__version__,
+                     getattr(jaxlib, "__version__", "?"), os.path.realpath(jaxlib.__file__), compiler_identity(),
                      " ".join(platform.libc_ver()), sys.version.split()[0]]
         for hdr in ("xla/ffi/api/ffi.h", "xla/ffi/api/c_api.h", "xla/ffi/api/api.h"):
             p = os.path.join(inc, hdr)
@@ -354,7 +357,7 @@ def shim():
             tmp = C.tmp_dir(so)
             try:
                 out = os.path.join(tmp, os.path.basename(so))
-                cmd = [cxx, "-O2", "-std=c++17", "-shared", "-fPIC", "-w", "-fopenmp", f"-I{inc}", src, "-o", out]
+                cmd = flags + [src, "-o", out]
                 r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
                 if r.returncode:
                     raise RuntimeError(f"building the host FFI shim with the C++ compiler {cxx!r} (OpenMP) failed:\n"

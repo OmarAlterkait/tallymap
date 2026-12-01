@@ -63,6 +63,8 @@ class RevOpts:
     single: bool = False       # T3: the top-level loop's adjoint is ONE while loop (checkpointed_while_single); set
                                # by vjp_prog only for a program it folded (fold_post)
     probe: tuple = None        # T3: (probe carry, truncation carry) of the folded loop (fold_post)
+    local: int = 0             # bytes per thread the checkpoint buffers may take (option rev_local, set by
+                               # _primitive._fit for a kernel over the GPU's memory outside JAX's pool); 0 = none
 
     # the re-tracer's hooks into reverse mode (_rewrite.retrace(rev=this)): _rewrite never imports this module
     def loop(self, top):
@@ -85,7 +87,7 @@ def rev_opts(opts=None):
     opts = dict(opts or {})
     c = opts.get("rev_checkpoints")
     auto = c is None or (isinstance(c, str) and c == "auto")
-    r = RevOpts(checkpoints=0 if auto else int(c))
+    r = RevOpts(checkpoints=0 if auto else int(c), local=int(opts.get("rev_local") or 0))
     if not auto and r.checkpoints < 1:
         raise ValueError("tallymap: rev_checkpoints must be >= 1 (or 'auto' / None)")
     return r
@@ -116,6 +118,11 @@ def rev_opts(opts=None):
 AUTO_C_SMALL = 16
 AUTO_C_MIN, AUTO_C_MAX = 4, 64
 AUTO_CKPT_BYTES = 65536          # of LOGICAL state bytes: lumen (306 B per state) gets C = 64
+#   The device bound (RevOpts.local): on a GPU the buffers are per-thread local memory, which the driver reserves for
+#   every resident thread outside JAX's pool; when a compiled adjoint's frame does not fit there, _primitive._fit
+#   derives it again with C also halved while the buffers exceed `local` bytes.  lumen SBND (189 B states, 27,296 B
+#   frame at C = 64) ran out of it on an A100 at XLA_PYTHON_CLIENT_MEM_FRACTION 0.95 (5.6 GiB to reserve) and on an
+#   RTX 2080 Ti at 0.8.
 LEAN_C = 16                      # C of an adjoint that is itself differentiated (second order): _primitive._lean
 
 
@@ -124,12 +131,13 @@ def state_bytes(xs):
     return int(sum(int(np.prod(jnp.shape(_phys(x)), dtype=np.int64)) * np.dtype(_dt(_phys(x))).itemsize for x in xs))
 
 
-def auto_checkpoints(sb, big, slots=3):
+def auto_checkpoints(sb, big, slots=3, local=0):
     """C for a loop state of sb bytes whose step is `big` (>= T3_MIN_EQNS equations): AUTO_C_MAX if big else
     AUTO_C_SMALL, halved while slots*C+1 states exceed AUTO_CKPT_BYTES (checkpointed_while keeps 3C+1, the
-    single-loop adjoint 2C+1), at least AUTO_C_MIN."""
+    single-loop adjoint 2C+1) or, with `local` (bytes per resident thread, RevOpts.local), that, at least
+    AUTO_C_MIN."""
     C = AUTO_C_MAX if big else AUTO_C_SMALL
-    while C > AUTO_C_MIN and (slots * C + 1) * sb > AUTO_CKPT_BYTES:
+    while C > AUTO_C_MIN and ((slots * C + 1) * sb > AUTO_CKPT_BYTES or 0 < local < (slots * C + 1) * sb):
         C //= 2
     return C
 
@@ -338,7 +346,7 @@ def checkpointed_while(cfn, bfn, cc, bc, init, kinds, opts=None, bflags=None, li
         return lax.while_loop(lambda c: cfn(cc, c), lambda c: bfn(bc, c), init)
 
     sb = state_bytes([init[j] for j in l_idx])
-    C = int(o.checkpoints) if o.checkpoints else auto_checkpoints(sb, big)
+    C = int(o.checkpoints) if o.checkpoints else auto_checkpoints(sb, big, local=o.local)
 
     def fwd(cc, bc, init):
         pb, pc, cc, bc, init = _fwd_operands(cc, bc, init, btal)
@@ -350,7 +358,8 @@ def checkpointed_while(cfn, bfn, cc, bc, init, kinds, opts=None, bflags=None, li
         k, out, head = lax.while_loop(lambda s: cfn(cc, s[1]), b_,
                                       (jnp.int32(0), init, _buf_new(C + 1, [init[j] for j in l_idx])))
         act = tuple(_active(bfn, bc, init, pb, pc, f_idx, w_idx))
-        record_reverse("loop", dict(checkpoints=C, auto=not o.checkpoints, n_state=len(s_idx), n_live=len(l_idx),
+        record_reverse("loop", dict(checkpoints=C, auto=not o.checkpoints, local=o.local,
+                                    n_state=len(s_idx), n_live=len(l_idx),
                                     n_float=len(f_idx), n_active=len(act), n_tok=len(w_idx), state_bytes=sb,
                                     ckpt_bytes=(3 * C + 1) * sb))
         return out, (cc, bc, init, k, head, _Static((pb, pc, act)))
@@ -627,7 +636,7 @@ def checkpointed_while_single(cfn, bfn, cc, bc, init, kinds, opts=None, bflags=N
         raise ValueError("tallymap: the single-loop adjoint cannot see the truncation carry (internal error)")
     tpos = l_idx.index(tr_c) if tr_c >= 0 else None
     sb = state_bytes([init[j] for j in l_idx])
-    C = int(o.checkpoints) if o.checkpoints else auto_checkpoints(sb, big, slots=2)
+    C = int(o.checkpoints) if o.checkpoints else auto_checkpoints(sb, big, slots=2, local=o.local)
 
     @jax.custom_vjp
     def loop(cc, bc, init):
@@ -636,7 +645,8 @@ def checkpointed_while_single(cfn, bfn, cc, bc, init, kinds, opts=None, bflags=N
     def fwd(cc, bc, init):
         pb, pc, cc, bc, init = _fwd_operands(cc, bc, init, btal)
         act = tuple(j for j in _active(bfn, bc, init, pb, pc, f_idx, w_idx) if j != pidx)
-        record_reverse("loop", dict(checkpoints=C, auto=not o.checkpoints, n_state=len(s_idx), n_live=len(l_idx),
+        record_reverse("loop", dict(checkpoints=C, auto=not o.checkpoints, local=o.local,
+                                    n_state=len(s_idx), n_live=len(l_idx),
                                     n_float=len(f_idx), n_active=len(act), n_tok=len(w_idx), state_bytes=sb,
                                     ckpt_bytes=(2 * C + 1) * sb, single=True))
         return list(init), (cc, bc, init, _Static((pb, pc, act)))   # (dead outputs: see the docstring)

@@ -66,8 +66,8 @@ A tally indexed by a TUPLE is the right way to get per-item vector outputs: `Sum
 ## Install
 
 ```
-pip install "tallymap @ git+https://github.com/OmarAlterkait/tallymap@v0.6.0rc1"         # CPU
-pip install "tallymap[cuda] @ git+https://github.com/OmarAlterkait/tallymap@v0.6.0rc1"   # + JAX's CUDA 12 plugin and NVRTC
+pip install "tallymap @ git+https://github.com/OmarAlterkait/tallymap@v0.9.1"         # CPU
+pip install "tallymap[cuda] @ git+https://github.com/OmarAlterkait/tallymap@v0.9.1"   # + JAX's CUDA 12 plugin and NVRTC
 ```
 
 For the tests, examples and benchmarks, clone the repository and install it editable:
@@ -76,7 +76,7 @@ For the tests, examples and benchmarks, clone the repository and install it edit
 git clone https://github.com/OmarAlterkait/tallymap && cd tallymap && pip install -e ".[cuda]"
 ```
 
-In a project that depends on tallymap, pin a tag (`@v0.6.0rc1`) as above. Until 1.0 a minor release may change the
+In a project that depends on tallymap, pin a tag (`@v0.9.1`) as above. Until 1.0 a minor release may change the
 API; `CHANGELOG.md` lists every change.
 
 A **C++17 compiler** (GCC or Clang; `$CXX` if set) builds the `jax.ffi` launch shim once per toolchain and jaxlib

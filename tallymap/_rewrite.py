@@ -337,6 +337,8 @@ def _interp(jaxpr, consts, args, flags, ctx, cap, rev, top, tags=None):
                     outs = list(ctx["claim"](*ins, **eqn.params))
                 elif not force and not any(_needs(s.jaxpr, rev, top, cap, ctx) for s in subs):
                     outs = bind(eqn, ins)
+                elif name in _CUSTOM:
+                    outs = _custom(eqn, ins, fin, force, ctx)
                 elif call_jaxpr(eqn) is not None:
                     s = call_jaxpr(eqn)
                     outs, oflags = _interp(s.jaxpr, s.consts, ins, fin, ctx, cap, rev, top)
@@ -354,6 +356,21 @@ def _interp(jaxpr, consts, args, flags, ctx, cap, rev, top, tags=None):
     if ctx.get("tread"):                   # a table returned (as a carry, branch result, per-item result): dense
         ctx["dense"].update(tg[v] for v in jaxpr.outvars if not isinstance(v, Literal) and v in tg)
     return [read(v) for v in jaxpr.outvars], [False if isinstance(v, Literal) else tf[v] for v in jaxpr.outvars]
+
+
+def _custom(eqn, ins, fin, force, ctx):
+    """a custom_jvp / custom_vjp function whose primal holds a while loop: bound unchanged, so its derivative rule
+    holds under every transformation (inlining it for the rewrite below lost the rule: grad and, under max_steps,
+    jvp differentiated the primal instead).  It is one operation of the item: max_steps does not cap its loops, and
+    reverse mode differentiates it through its rule, not through a checkpointed loop.  A tally, spawn or Records
+    claim inside it would need the rewrite, which would drop the rule: refused."""
+    inner = ctx.get("spawn") is not None or ctx.get("claim") is not None
+    if force or any(fin) or (inner and contains(call_jaxpr(eqn).jaxpr, ("tallymap_spawn", "tallymap_claim"))):
+        from ._api import UnsupportedError  # (here: _api imports this module)
+        raise located(UnsupportedError(
+            f"tallymap: a tally, spawn or Records claim inside a {eqn.primitive.name.replace('_call', '')} "
+            "function is not supported (its derivative rule would be lost); move it out of the custom function"), eqn)
+    return bind(eqn, ins)
 
 
 def _flags_through(eqn, fin, any_branch=False):

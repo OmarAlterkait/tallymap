@@ -4,6 +4,75 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## 0.9.1 - 2026-11-30
+
+Tested: the full suite on JAX 0.6.2, with and without `--x64`, on CPU and on GPU (H200). All pass except
+`tests/cellbytes.py` with `--x64` on the CPU (Known issues, below; it passes on the H200).
+
+### Fixed
+
+- Reverse mode on a GPU no longer runs out of the memory outside JAX's pool. A checkpointed loop's buffers are
+  per-thread local memory, which the CUDA driver reserves for every resident thread of the device from what JAX did
+  not preallocate. Before an adjoint whose C is automatic runs on a GPU, its compiled kernel's frame (read from the
+  cubin) times the resident threads is checked against the driver's free memory outside JAX's pool
+  (`tallymap/_device.py`); when it does not fit, the adjoint is derived again with its checkpoint buffers lowered by
+  the overflow, until a kernel fits or C cannot shrink. Nothing is estimated and no constant is added. lumen's SBND
+  gradient on an A100: at `XLA_PYTHON_CLIENT_MEM_FRACTION=0.8` C stays 64; at 0.95 (out of memory before: 5.6 GiB
+  to reserve) it runs at C = 8 (4 families, 6,128 B per thread) or C = 4 (8 families, 6,464 B), bit for bit the
+  gradient at C = 64. A given `rev_checkpoints` is used as given. `tm.diagnostics()` records each loop's bound
+  (`local`).
+- A `custom_jvp` / `custom_vjp` function whose primal holds a `while_loop` lost its derivative rule: under `jax.grad`,
+  and under `jax.jvp` with `max_steps`, the re-tracer inlined it and differentiated the loop instead (a rule of 3
+  around a loop of derivative 16 gave 16). Such a function is now bound unchanged, as one operation of the item:
+  its rule holds, and `max_steps` does not cap its loops. A tally, spawn or Records claim inside it raises
+  `UnsupportedError`. `tests/edge.py` checks grad and jvp, with and without `max_steps`, inside and outside the
+  item's loop.
+- Kernel backend, GPU: the CUDA driver queries made when a kernel is first loaded (device, SM count, occupancy,
+  function attributes) are checked; a failed one returns an error. Before, it left the SM count or the occupancy
+  at 0 and the kernel ran on a one-block grid, silently and very slowly.
+- The cache key of the FFI shims (cuda and CPU) holds their build flags and the tallymap version: a release that
+  changes only the flags no longer loads a shim built with the old ones. The shims are rebuilt once.
+- Docs: the CPU kernel backend is deterministic only with one thread (`docs/float_semantics.md`,
+  `docs/validation.md`); with several, f32 sums change from run to run as on a GPU (measured: 4 threads, 4 runs, 4
+  results). The README's install line pinned `v0.6.0rc1`.
+
+### Added
+
+- `batch=B` on `tm.output_memory`, `tm.call_memory`, `tm.cell_bytes` and `tm.max_cells`: the memory of a `jax.vmap` of
+  B calls that batches an operand the call is not linear in (the general batching rule: one launch per member, in
+  `lax.map`). The other B - 1 members' returned outputs are held beside the running launch: per cell each output's
+  tallies (a jvp's tangent of a float one too) and, for a Records output, its one-pass keys and the copy of each
+  integer field a resource limit sets to -1. A caller sizing a Records capacity under `jax.vmap` (lumen) no longer
+  copies tallymap's output layout. Measured on an A100 (lumen SK, jax 0.6.2, 2 members, a 40 B record with two int32
+  fields): 56 B per slot beyond one launch, as stated. tests/cellbytes.py checks the bound for Records and exact sums
+  at B = 2 and 4.
+
+### Removed
+
+- Kernel backend, GPU: small read-only tables (broadcast inputs and hoisted constants up to 2 KB, 4 KB per block)
+  are no longer staged in shared memory at kernel start (`kernel.SHARED_TABLES` / `SHARED_TABLE_MAX`, and the regex
+  rewrite of the generated source that did it). Outputs are bit for bit those of the staged kernels. Measured on an
+  A100 (JAX 0.6.2, 2 interleaved rounds): lumen's seven detectors and NEXT-100, forward (both loops) and value and
+  gradient, 0.94-1.04x; `benchmarks/vs_jax` cells (tm_cuda) and `benchmarks/toy_bench.py` 0.99-1.23x (the toy walk's
+  256-bin table 1.04-1.16x, the shower's gradient 1.23x).
+
+### Deprecated
+
+- `TALLYMAP_CUDA_CACHE` (the cache's name before 0.7.0) warns with a `DeprecationWarning`; from 0.10 it is ignored.
+  Set `TALLYMAP_CACHE`.
+
+### Known issues
+
+- xla backend with `jax_enable_x64`, on the CPU: `tm.cell_bytes` / `tm.output_memory` of a fixed-point Sum with a
+  non-float32 float dtype can be under the call's peak memory. A float16 Sum at 2^23 cells (`tests/cellbytes.py`,
+  JAX 0.6.2) is stated at 22 B per cell (42 under jvp) and holds 52 (74). XLA orders each emit's read-only wrap guard
+  (`_wnorm`) after the next scatter-add into the int64 pair accumulator and keeps copies of it (three live, 48 B per
+  cell); an int32 Sum, the same code, is scheduled without them (20 B). Present since 0.9.0; float32 fixed-point
+  (exact) Sums, the kernel backend and runs without x64 are not affected. `lax.optimization_barrier` between the
+  guard and its scatter keeps the outputs bit for bit but does not remove the copies, adds them to the int32 Sum
+  (54 B) and is 1.1-10.7x slower with x64, so it is not used. `tests/cellbytes.py` fails these cases with x64 on the
+  CPU.
+
 ## 0.9.0 - 2026-11-29
 
 Tested: the full suite on CPU on every JAX in `TESTED_JAX` (0.6.2, 0.7.2, 0.8.3, 0.9.2, 0.10.2, 0.11.2,

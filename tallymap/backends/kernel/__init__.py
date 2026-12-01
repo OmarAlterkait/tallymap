@@ -27,7 +27,6 @@ from ..._compat import key_impl
 from ..._jaxpr import digest
 from . import codegen, ranges
 from . import compile as C
-from . import kernel as _kernel_mod  # (the module: this package's `kernel` is the function below)
 from .codegen import CodegenError, is_key_dtype
 from .kernel import BLOCK, build_source
 
@@ -57,8 +56,7 @@ def _key(p, opts):
                   for s in p.tallies),
             p.nP, p.nB, p.trunc, None if p.spawn is None else int(p.spawn.capacity), p.nact, p.rec,
             tuple(sorted(opts.items())),
-            codegen.FILL, codegen.INPLACE, codegen.GUARDED, ranges.ENABLE,     # (test-only switches that change
-            _kernel_mod.SHARED_TABLES, _kernel_mod.SHARED_TABLE_MAX)           #  the source)
+            codegen.FILL, codegen.INPLACE, codegen.GUARDED, ranges.ENABLE)     # (test-only switches: the source)
 
 
 # 'fast' (opt-in; validated statistically, never bitwise): approx's div / sqrt plus FMA contraction of every f32 / f64
@@ -88,6 +86,7 @@ class Kernel:
             return
         cubin, self.info = C.compile_cubin(self.src, C.device_arch(), MATH_OPTS[math])
         C.check_frame(cubin, p.where, note)      # run-or-raise: over CUDA's per-thread local limit never launches
+        self.frame = max(C.frame_bytes(cubin).values(), default=0)     # per-thread local bytes (_primitive._fit)
         self.kid = C.register_kernel(cubin, note)
 
 

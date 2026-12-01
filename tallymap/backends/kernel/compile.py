@@ -27,10 +27,18 @@ TARGET = "tallymap_cuda_launch"
 OPTS = ["-fmad=false", "--std=c++17", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"]
 
 
+_WARNED = []
+
+
 def cache_dir():
-    # (TALLYMAP_CUDA_CACHE: the name before 0.7.0, which still works; TALLYMAP_CACHE wins when both are set)
-    d = (os.environ.get("TALLYMAP_CACHE") or os.environ.get("TALLYMAP_CUDA_CACHE")
-         or os.path.join(os.path.expanduser("~"), ".cache", "tallymap"))
+    # (TALLYMAP_CUDA_CACHE: the name before 0.7.0; deprecated, removed in 0.10; TALLYMAP_CACHE wins when both are set)
+    old = os.environ.get("TALLYMAP_CUDA_CACHE")
+    if old and not _WARNED:
+        _WARNED.append(1)
+        import warnings
+        warnings.warn("tallymap: TALLYMAP_CUDA_CACHE is deprecated and is ignored from 0.10; set TALLYMAP_CACHE",
+                      DeprecationWarning, stacklevel=2)
+    d = (os.environ.get("TALLYMAP_CACHE") or old or os.path.join(os.path.expanduser("~"), ".cache", "tallymap"))
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -187,8 +195,11 @@ def shim():
         src = os.path.join(HERE, "shim.cc")
         inc = jax.ffi.include_dir()
         cxx = host_cxx()
+        flags = [str(cxx), "-O2", "-std=c++17", "-shared", "-fPIC", "-w", f"-I{inc}"]
+        # (the key holds the build flags and the tallymap version: a release that changes only the flags
+        # must not load a shim built with the old ones)
         with open(src) as f:
-            parts = [f.read(), inc, jax.__version__, getattr(jaxlib, "__version__", "?"),
+            parts = [f.read(), " ".join(flags), _versions(), inc, jax.__version__, getattr(jaxlib, "__version__", "?"),
                      os.path.realpath(jaxlib.__file__), str(cxx),
                      (_cmd([cxx, "--version"]).splitlines() or [""])[0],
                      " ".join(platform.libc_ver()), platform.machine(), sys.version.split()[0]]
@@ -205,7 +216,7 @@ def shim():
             tmp = tmp_dir(so)
             try:
                 out = os.path.join(tmp, os.path.basename(so))
-                cmd = [cxx, "-O2", "-std=c++17", "-shared", "-fPIC", "-w", f"-I{inc}", src, "-o", out, "-ldl"]
+                cmd = flags + [src, "-o", out, "-ldl"]
                 r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
                 if r.returncode:
                     raise RuntimeError(f"tallymap: building the cuda FFI shim with the host C++ compiler {cxx!r} "

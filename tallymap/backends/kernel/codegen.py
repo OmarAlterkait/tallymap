@@ -254,7 +254,7 @@ class Lazy(Val):
 # inlined lazy nodes per element; above it a lazy result is computed into a local array.
 # MEASURED (LUCiD recon item, 2080 Ti, forward; compile s / run s):  256: 1543 / 9.04   128: 1209 / 8.15
 # 64: 839 / 7.24   32: 834 / 6.87   16: 1557 / 6.86.  85% of compile time is NVRTC's C++ -> PTX front end, and long
-# inlined expressions are what it chokes on.  Results bitwise identical at every cap; perf net unchanged.
+# inlined expressions are what it chokes on.  Results bitwise identical at every cap; run time 9.04 -> 6.87 s at 32.
 LAZY_MAX_COST = 32
 
 
