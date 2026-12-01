@@ -18,6 +18,20 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
   to reserve) it runs at C = 8 (4 families, 6,128 B per thread) or C = 4 (8 families, 6,464 B), bit for bit the
   gradient at C = 64. A given `rev_checkpoints` is used as given. `tm.diagnostics()` records each loop's bound
   (`local`).
+- A `custom_jvp` / `custom_vjp` function whose primal holds a `while_loop` lost its derivative rule: under `jax.grad`,
+  and under `jax.jvp` with `max_steps`, the re-tracer inlined it and differentiated the loop instead (a rule of 3
+  around a loop of derivative 16 gave 16). Such a function is now bound unchanged, as one operation of the item:
+  its rule holds, and `max_steps` does not cap its loops. A tally, spawn or Records claim inside it raises
+  `UnsupportedError`. `tests/edge.py` checks grad and jvp, with and without `max_steps`, inside and outside the
+  item's loop.
+- Kernel backend, GPU: the CUDA driver queries made when a kernel is first loaded (device, SM count, occupancy,
+  function attributes) are checked; a failed one returns an error. Before, it left the SM count or the occupancy
+  at 0 and the kernel ran on a one-block grid, silently and very slowly.
+- The cache key of the FFI shims (cuda and CPU) holds their build flags and the tallymap version: a release that
+  changes only the flags no longer loads a shim built with the old ones. The shims are rebuilt once.
+- Docs: the CPU kernel backend is deterministic only with one thread (`docs/float_semantics.md`,
+  `docs/validation.md`); with several, f32 sums change from run to run as on a GPU (measured: 4 threads, 4 runs, 4
+  results). The README's install line pinned `v0.6.0rc1`.
 
 ### Added
 
@@ -29,6 +43,20 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
   copies tallymap's output layout. Measured on an A100 (lumen SK, jax 0.6.2, 2 members, a 40 B record with two int32
   fields): 56 B per slot beyond one launch, as stated. tests/cellbytes.py checks the bound for Records and exact sums
   at B = 2 and 4.
+
+### Removed
+
+- Kernel backend, GPU: small read-only tables (broadcast inputs and hoisted constants up to 2 KB, 4 KB per block)
+  are no longer staged in shared memory at kernel start (`kernel.SHARED_TABLES` / `SHARED_TABLE_MAX`, and the regex
+  rewrite of the generated source that did it). Outputs are bit for bit those of the staged kernels. Measured on an
+  A100 (JAX 0.6.2, 2 interleaved rounds): lumen's seven detectors and NEXT-100, forward (both loops) and value and
+  gradient, 0.94-1.04x; `benchmarks/vs_jax` cells (tm_cuda) and `benchmarks/toy_bench.py` 0.99-1.23x (the toy walk's
+  256-bin table 1.04-1.16x, the shower's gradient 1.23x).
+
+### Deprecated
+
+- `TALLYMAP_CUDA_CACHE` (the cache's name before 0.7.0) warns with a `DeprecationWarning`; from 0.10 it is ignored.
+  Set `TALLYMAP_CACHE`.
 
 ## 0.9.0 - 2026-11-29
 

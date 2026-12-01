@@ -32,9 +32,10 @@ used to answer a B question.
   on the host. The inputs then differ by one unit in the last place from the jitted ones, and chaotic Monte Carlo
   paths diverge from there to O(1) differences. This has produced more false alarms than any other mistake on
   this list.
-- Expect bitwise agreement only from deterministic sums: CPU, or `Sum(fixed_point=True)` (exact for float32, int64 fixed point otherwise). f32
-  tallies on a GPU are accumulated with atomics on the kernel backend and with a GPU scatter-add on the xla
-  backend, so their summation order, and their last bits, change from run to run. Rerun the same keys twice as
+- Expect bitwise agreement only from deterministic sums: the xla backend on the CPU, the kernel backend on the CPU with
+  one thread, or `Sum(fixed_point=True)` (exact for float32, int64 fixed point otherwise). Other f32 tallies are
+  accumulated with atomics (the kernel backend on a GPU, or on the CPU with several threads) or a GPU scatter-add
+  (the xla backend), so their summation order, and their last bits, change from run to run. Rerun the same keys twice as
   the control before blaming a difference on anything else.
 - Set `jax_default_matmul_precision='highest'` for any GPU parity test. JAX's default on recent NVIDIA GPUs is a
   TF32 matmul, which biases results at the 1e-4 level.

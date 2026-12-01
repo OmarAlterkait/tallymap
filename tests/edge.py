@@ -1663,19 +1663,17 @@ def _(b):
     return "close (CPU: the mode is ignored)"
 
 
-@case("staged tables: small broadcast / constant tables read from shared memory == SHARED_TABLES off == xla "
-      "(bitwise)", ["auto"])
+@case("small tables: broadcast / closed-over constant / bool / odd-byte tables and a 16 KB one, gathered == xla",
+      ["auto"])
 def _(b):
-    """kernel._stage_tables: small tables (a broadcast f32 input, a closed-over int32 constant, a bool table, an odd
-    byte count) are copied into shared memory per block and read there; a table over SHARED_TABLE_MAX stays global.
-    Arms: kernel.SHARED_TABLES = 0 (the cubins must differ) and xla; gathers and integer arithmetic are exact."""
-    import importlib
-    KM = importlib.import_module("tallymap.backends.kernel.kernel")
+    """reads of small tables (a broadcast f32 input, a closed-over int32 constant, a bool table, a 7-byte uint8 table)
+    and of a 16 KB one; gathers and integer arithmetic are exact.  (Until 0.9.0 the small ones were staged in shared
+    memory; that was removed for measuring under ~25 %.)"""
     ftab = jnp.arange(37).astype(F) * F(0.75) - F(4.0)            # broadcast input (in_axes None)
     ctab = jnp.asarray((np.arange(50, dtype=np.int32) * 13) % 29 - 7)        # a closed-over constant
     btab = jnp.asarray(np.arange(19) % 3 == 0)                                # bool
     u8t = jnp.asarray((np.arange(7) * 37 % 251).astype(np.uint8))             # 7 bytes: not a multiple of 4
-    big = jnp.asarray(np.arange(4096, dtype=np.int32) * 3)                    # 16 KB: stays in global memory
+    big = jnp.asarray(np.arange(4096, dtype=np.int32) * 3)                    # 16 KB
 
     def item(t, x, key, tab):
         def body(k, acc):
@@ -1688,18 +1686,8 @@ def _(b):
         return t, acc
     ii = jnp.arange(N, dtype=jnp.int32) % 23
     run = lambda bk: V(item, bk, in_axes=(0, 0, None))(ii, keys, ftab)
-    g = lambda a, k, tb: V(item, "auto", in_axes=(0, 0, None))(a, k, tb).per_item
-    if GPU:                                  # (the CPU target stages nothing: the host has no per-block memory)
-        assert_arms_differ(g, g, ii, keys, ftab, patch_b=(KM, dict(SHARED_TABLES=0)))   # instrument: staged
-    on = run("auto")
-    with patched(KM, SHARED_TABLES=0):
-        off = run("auto")
-    xl = run("xla")
-    for a, c in zip(jax.tree_util.tree_leaves(on), jax.tree_util.tree_leaves(off)):
-        if np.asarray(a).tobytes() != np.asarray(c).tobytes():
-            raise Fail("the staged-table result differs (bits) from the global-table result")
-    close(on, xl, what="vs xla")
-    return "bitwise equal to the unstaged cubin (which differs); == xla"
+    close(run("auto"), run("xla"), what="vs xla")
+    return "== xla"
 
 
 @case("guarded update: jnp.where(p, x.at[i].set(v), x) as one guarded store == codegen.GUARDED off == xla "
@@ -2414,6 +2402,50 @@ def _(b):
     close(jax.jit(outer)(TH, F(2.0))[0], TH * 2.0 * xs.sum(), rtol=1e-5)
     close(jax.jit(jax.grad(lambda q, w: outer(q, w).sum()))(TH, F(2.0)), 2.0 * xs.sum(), rtol=1e-5)
     return "leak: " + m.split(".")[1][:60] + "...; explicit argument: jvp matches; outer-jit closure runs"
+
+
+@case("custom_jvp / custom_vjp whose primal holds a while loop: the rule holds under grad and jvp, with and "
+      "without max_steps, also inside the item's loop (it was inlined and differentiated through the loop)")
+def _(b):
+    def loop16(a):                                   # a * 2^4 by a while loop
+        return lax.while_loop(lambda c: c[0] < 4, lambda c: (c[0] + 1, c[1] * 2.0), (0, a))[1]
+
+    @jax.custom_jvp
+    def hj(a):
+        return loop16(a)
+
+    @hj.defjvp
+    def _hj(p, tg):
+        return hj(p[0]), 3.0 * tg[0]                 # deliberately NOT the primal's derivative (16)
+
+    @jax.custom_vjp
+    def hv(a):
+        return loop16(a)
+    hv.defvjp(lambda a: (loop16(a), None), lambda _, g: (3.0 * g,))
+
+    def mk(h, inloop):
+        def item(t, x, th):
+            if inloop:                                # inside the item's own while loop
+                def body(c):
+                    k, t = c
+                    return k + 1, t.add("Q", 0, h(th * x))
+                _, t = lax.while_loop(lambda c: c[0] < 2, body, (0, t))
+                return t, None
+            return t.add("Q", 0, h(th * x)), None
+        return item
+    want = 3.0 * float(xs.sum())
+    out = []
+    for nm, h, modes in (("custom_jvp", hj, ("grad", "jvp")), ("custom_vjp", hv, ("grad",))):
+        for inloop in (False, True):
+            for kw in ({}, {"max_steps": 8}):
+                f = V(mk(h, inloop), b, in_axes=(0, None), **kw)
+                loss = lambda q: f(xs, q).outputs["Q"][0]
+                close(loss(TH), 16.0 * TH * xs.sum() * (2 if inloop else 1), what=f"{nm} value")
+                for m in modes:
+                    d = jax.grad(loss)(TH) if m == "grad" else jax.jvp(loss, (TH,), (F(1.0),))[1]
+                    close(d, want * (2 if inloop else 1), what=f"{nm} {m} inloop={inloop} {kw}")
+                out.append(nm)
+    return "rule (3) honoured, not the loop's derivative (16), in %d configurations" % len(out)
 
 
 @case("jnp.linalg.solve / inv inside an item: cuda raises the ordinary UnsupportedError (no rule)", ["auto"])
