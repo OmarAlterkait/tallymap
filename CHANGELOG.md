@@ -58,6 +58,18 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
 - `TALLYMAP_CUDA_CACHE` (the cache's name before 0.7.0) warns with a `DeprecationWarning`; from 0.10 it is ignored.
   Set `TALLYMAP_CACHE`.
 
+### Known issues
+
+- xla backend with `jax_enable_x64`, on the CPU: `tm.cell_bytes` / `tm.output_memory` of a fixed-point Sum with a
+  non-float32 float dtype can be under the call's peak memory. A float16 Sum at 2^23 cells (`tests/cellbytes.py`,
+  JAX 0.6.2) is stated at 22 B per cell (42 under jvp) and holds 52 (74). XLA orders each emit's read-only wrap guard
+  (`_wnorm`) after the next scatter-add into the int64 pair accumulator and keeps copies of it (three live, 48 B per
+  cell); an int32 Sum, the same code, is scheduled without them (20 B). Present since 0.9.0; float32 fixed-point
+  (exact) Sums, the kernel backend and runs without x64 are not affected. `lax.optimization_barrier` between the
+  guard and its scatter keeps the outputs bit for bit but does not remove the copies, adds them to the int32 Sum
+  (54 B) and is 1.1-10.7x slower with x64, so it is not used. `tests/cellbytes.py` fails these cases with x64 on the
+  CPU.
+
 ## 0.9.0 - 2026-11-29
 
 Tested: the full suite on CPU on every JAX in `TESTED_JAX` (0.6.2, 0.7.2, 0.8.3, 0.9.2, 0.10.2, 0.11.2,
