@@ -184,6 +184,8 @@ def _run1(node, args, platform, ndev=1):
         _warn_once(f"tallymap: the kernel backend compiles for CUDA GPUs and CPUs, not for {platform!r}; running the "
                    "xla backend (plain JAX)", node.site)
         return list(XB.run(p, pi, bc, target=platform, **opts))
+    if platform == "cuda":
+        p = _fit(node, opts)
     try:
         return list(KB.run(p, pi, bc, target=platform, ndev=ndev, **opts))
     except UnsupportedError as e:
@@ -192,6 +194,40 @@ def _run1(node, args, platform, ndev=1):
         raise UnsupportedError(f"{e}\ntallymap: the kernel backend cannot compile this program; pass "
                                "backend='xla' to run it in plain JAX (the portable interpreter, much slower; "
                                "it runs every JAX primitive that has no side effects)") from None
+
+
+def _fit(node, opts):
+    """node's program, or for an adjoint whose C is automatic the same adjoint at the largest C whose kernel fits the
+    GPU's memory outside JAX's pool.  A kernel's local memory (an adjoint's checkpoint buffers) is reserved by the
+    driver for every resident thread from what JAX did not preallocate (_device.outside_pool), so a compiled frame F
+    fits when F x resident threads <= the free bytes there.  When it does not, the adjoint is derived again (as
+    _lean does) with its checkpoint buffers' bytes per thread lowered by the overflow (RevOpts.local), until a kernel
+    fits or C cannot shrink (then the launch's own out-of-memory error names the bytes).  C changes the work, not the
+    values.  Every candidate is compiled (its cubin cached), and the frame read from it: nothing is estimated."""
+    if node.kind != "adjoint" or node.base is None or opts.get("rev_checkpoints") is not None:
+        return node.prog
+    got = node.__dict__.get("_fit")
+    if got is not None:
+        return got
+    from ._device import outside_pool
+    o = outside_pool()
+    p = node.prog
+    if o is not None and o[1] > 0:
+        per = o[0] // o[1]                     # free bytes outside the pool per resident thread
+        schedule, math = opts.get("schedule", "item"), opts.get("cuda_math") or "approx"
+        budget, seen = None, set()
+        while True:
+            kern = KB.kernel(p, target="cuda", schedule=schedule, strict=False, math=math)
+            over = kern.frame - per
+            if over <= 0 or kern.kid in seen:
+                break
+            seen.add(kern.kid)
+            budget = (kern.frame if budget is None else budget) - over     # (the buffers are at most the frame)
+            if budget <= 0:
+                break
+            p = vjp_prog(node.base, node.pp, node.pb, dict(node.opts, rev_local=budget))
+    object.__setattr__(node, "_fit", p)
+    return p
 
 
 def _warn_once(msg, site=None):

@@ -45,8 +45,9 @@ def _out(kind, S):
             "rec": lambda: tm.Records({"s": jnp.int32, "t": F32}, capacity=S)}[kind]()
 
 
-def measure(backend, kind, deriv, S):
+def measure(backend, kind, deriv, S, batch=1):
     """(in a fresh process) -> dict(peak=, compiled=): the runtime peak device memory of one jitted call of the toy
+    (batch > 1: a jax.vmap of it over `batch` copies of its mapped operand, forward only)
     (GPU: memory_stats peak_bytes_in_use over the bytes in use before it; CPU: the process's VmHWM growth over its
     VmRSS before it) and XLA's compiled memory analysis (temp + arguments + outputs - aliased)."""
     import json
@@ -74,7 +75,10 @@ def measure(backend, kind, deriv, S):
     v = tm.vmap(item, outputs={"Q": out}, in_axes=(0, 0, None), backend=backend, **xo)
     get = (lambda r: r.outputs["Q"]["t"]) if kind == "rec" else (lambda r: r.outputs["Q"])
     args = (xs, ks, th)
-    if deriv == "forward":
+    if batch > 1:                             # (x batched: an operand the call is not linear in -> lax.map)
+        f = jax.vmap(lambda x, k, th: get(v(x, k, th)), in_axes=(0, None, None))              # noqa: E731
+        args = (jnp.stack([xs * (1 + j / 8) for j in range(batch)]), ks, th)
+    elif deriv == "forward":
         f = lambda x, k, th: get(v(x, k, th))                                                 # noqa: E731
     elif deriv == "jvp":
         f = lambda x, k, th: jax.jvp(lambda th: get(v(x, k, th)), (th,), (F32(1),))           # noqa: E731
@@ -107,13 +111,14 @@ def measure(backend, kind, deriv, S):
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--measure":
-    measure(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]))
+    measure(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6]))
     sys.exit(0)
 
 
-def measured(backend, kind, deriv, S):
+def measured(backend, kind, deriv, S, batch=1):
     import json
-    p = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--measure", backend, kind, deriv, str(S)],
+    p = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--measure", backend, kind, deriv, str(S),
+                        str(batch)],
                        capture_output=True, text=True, timeout=1200, env=dict(os.environ))
     line = [ln for ln in p.stdout.splitlines() if ln.startswith("MEASURED ")]
     if not line:
@@ -190,6 +195,29 @@ def _(b):
     if bad:
         raise Fail("; ".join(bad))
     return f"{len(cfg)} configurations: " + ", ".join(rows[:4]) + " ..."
+
+
+@case("output_memory(batch=B) >= the measured peak of a jax.vmap of B calls (lax.map), B = 2, 4; S = 2^22")
+def _(b):
+    bad, rows = [], []
+    for kind in ("rec", "exact"):
+        S = 1 << 22
+        for B in (2, 4):
+            m = measured(b, kind, "forward", S, B)
+            om = tm.output_memory(_out(kind, S), b, batch=B)
+            hi = max([m["peak"]] + ([m["compiled"]] if GPU and m["compiled"] is not None else []))
+            if not m["peak"] and m["compiled"] is not None:
+                hi = m["compiled"]
+            rows.append(f"{kind}/B{B}: api {om.total(S) / S:.1f} meas {hi / S:.1f}")
+            # the bound holds; on a GPU its slope is tight as the single call's (B - 1 members' outputs past one
+            # launch; the CPU's high-water mark does not see the stacked members' pages until they are written)
+            tight = not GPU or om.per_cell * S <= LOOSE.get((b, kind), MARGIN) * hi + SLACK
+            if not (hi <= om.total(S) + SLACK and tight):
+                bad.append(rows[-1])
+    print("   ", "; ".join(rows), flush=True)
+    if bad:
+        raise Fail("; ".join(bad))
+    return "; ".join(rows)
 
 
 @case("cell_bytes / max_cells: arguments, limits, monotone; a Sum past 2^31 - 1 cells raises", ["xla"])
