@@ -6,6 +6,9 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
 ## 0.9.1 - 2026-11-30
 
+Tested: the full suite on JAX 0.6.2, with and without `--x64`, on CPU and on GPU (H200). All pass except
+`tests/cellbytes.py` with `--x64` on the CPU (Known issues, below; it passes on the H200).
+
 ### Fixed
 
 - Reverse mode on a GPU no longer runs out of the memory outside JAX's pool. A checkpointed loop's buffers are
