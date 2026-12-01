@@ -366,7 +366,7 @@ def _custom(eqn, ins, fin, force, ctx):
     claim inside it would need the rewrite, which would drop the rule: refused."""
     inner = ctx.get("spawn") is not None or ctx.get("claim") is not None
     if force or any(fin) or (inner and contains(call_jaxpr(eqn).jaxpr, ("tallymap_spawn", "tallymap_claim"))):
-        from ._api import UnsupportedError     # (here: _api imports this module)
+        from ._api import UnsupportedError  # (here: _api imports this module)
         raise located(UnsupportedError(
             f"tallymap: a tally, spawn or Records claim inside a {eqn.primitive.name.replace('_call', '')} "
             "function is not supported (its derivative rule would be lost); move it out of the custom function"), eqn)
