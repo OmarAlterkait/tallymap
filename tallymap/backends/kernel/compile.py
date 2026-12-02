@@ -27,8 +27,19 @@ TARGET = "tallymap_cuda_launch"
 OPTS = ["-fmad=false", "--std=c++17", "--ftz=false", "--prec-div=true", "--prec-sqrt=true"]
 
 
+_WARNED = []
+
+
 def cache_dir():
-    d = os.environ.get("TALLYMAP_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "tallymap")
+    # (TALLYMAP_CUDA_CACHE: the name before 0.7.0; deprecated, removed in 0.10; TALLYMAP_CACHE wins when both are set)
+    old = os.environ.get("TALLYMAP_CUDA_CACHE")
+    if old and not _WARNED:
+        _WARNED.append(1)
+        import warnings
+        # (a FutureWarning: Python's default filters show it, and no stacklevel reaches user code from a lowering)
+        warnings.warn("tallymap: TALLYMAP_CUDA_CACHE is deprecated and is ignored from 0.10; set TALLYMAP_CACHE",
+                      FutureWarning, stacklevel=2)
+    d = (os.environ.get("TALLYMAP_CACHE") or old or os.path.join(os.path.expanduser("~"), ".cache", "tallymap"))
     os.makedirs(d, exist_ok=True)
     return d
 
