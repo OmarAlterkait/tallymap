@@ -42,6 +42,7 @@ def _out(kind, S):
             "i32": lambda: tm.Sum((S,), jnp.int32),
             "fxi32": lambda: tm.Sum((S,), jnp.int32, fixed_point=True, scale=2.0 ** 10),
             "fx16": lambda: tm.Sum((S,), jnp.float16, fixed_point=True, scale=2.0 ** 10),
+            "bf16": lambda: tm.Sum((S,), jnp.bfloat16), "f16": lambda: tm.Sum((S,), jnp.float16),
             "rec": lambda: tm.Records({"s": jnp.int32, "t": F32}, capacity=S)}[kind]()
 
 
@@ -89,7 +90,7 @@ def measure(backend, kind, deriv, S, batch=1):
         def f(th, x, k, ct):
             o, b = jax.vjp(lambda th: get(v(x, k, th)), th)
             return o, b(ct)[0]
-        dt = jnp.float16 if kind == "fx16" else F32
+        dt = {"fx16": jnp.float16, "f16": jnp.float16, "bf16": jnp.bfloat16}.get(kind, F32)
         args = (th, xs, ks, jnp.asarray(rng.uniform(0, 1, S).astype(np.float32)).astype(dt))
     c = jax.jit(f).lower(*args).compile()
     ma = c.memory_analysis()
@@ -164,11 +165,12 @@ DER = ("forward", "jvp", "grad", "vjp")
 MCFG = {"auto": [("exact", d) for d in DER] + [("f32", d) for d in DER]
         + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER],
         "xla": [("exact", d) for d in DER] + [("f32", d) for d in DER] + [("fx16", d) for d in DER]
+        + [("bf16", d) for d in DER] + [("f16", d) for d in DER]
         + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER]}
 MARGIN, SLACK = 1.3, 16 << 20      # slope x cells <= MARGIN x measured + SLACK; measured <= total + SLACK
 # (xla plain float sums, Records: partial rows and canonical copies whose holding XLA schedules differently per
 # size, platform and jax version: 2x - 3x)
-LOOSE = {("xla", "f32"): 2.0, ("xla", "rec"): 3.0, ("auto", "rec"): 2.0}
+LOOSE = {("xla", "f32"): 2.0, ("xla", "bf16"): 2.0, ("xla", "f16"): 2.0, ("xla", "rec"): 3.0, ("auto", "rec"): 2.0}
 
 
 @case("cell_bytes >= the measured peak memory, within 30% (xla plain sums, Records: 2-3x) + 16 MiB (S = 2^23, 2^19)")

@@ -14,6 +14,7 @@ import math
 from typing import NamedTuple
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 MAX_CELLS = (1 << 31) - 1            # every backend indexes an output's cells with int32 (tally indices, emits)
@@ -67,7 +68,7 @@ def _size(output):
 
 
 def _isfloat(dt):
-    return np.issubdtype(dt, np.inexact)
+    return jnp.issubdtype(dt, jnp.inexact)        # (numpy's issubdtype: False for bfloat16)
 
 
 def _kernel(dt, kind):
@@ -110,8 +111,12 @@ def _xla(dt, kind, S, plat, x64):
     # largest value at or below S: (ROWS - 1) S up to S = ROWS_ELEMS / ROWS, then ROWS_ELEMS - ROWS_ELEMS / ROWS
     # (non-decreasing in S).  A small output's rows are small: bounding them by ROWS_ELEMS alone stated 134 MB per
     # float32 tally at any S, which refused lumen's Records launches on a CI runner with 2 GB free.
+    # bfloat16 rows: XLA adds them in float32 (4 B per element) and rounds each scatter's float32 result to bfloat16
+    # and back, a third float32 copy of the rows live with the two (jax 0.6.2 CPU buffer assignment; float16 rows
+    # stay float16 there)
     rows = min((X.ROWS - 1) * S, X.ROWS_ELEMS - X.ROWS_ELEMS // X.ROWS)
-    return 2 * (1 + low) * out + out, 0, 2 * out * rows, out
+    rb, k = (4, 3) if dt == jnp.bfloat16 else (out, 2)
+    return k * (1 + low) * rb + out, 0, k * rb * rows, out
 
 
 def _model(output, backend, derivative, S, plat, x64):
