@@ -111,11 +111,11 @@ def _xla(dt, kind, S, plat, x64):
     # largest value at or below S: (ROWS - 1) S up to S = ROWS_ELEMS / ROWS, then ROWS_ELEMS - ROWS_ELEMS / ROWS
     # (non-decreasing in S).  A small output's rows are small: bounding them by ROWS_ELEMS alone stated 134 MB per
     # float32 tally at any S, which refused lumen's Records launches on a CI runner with 2 GB free.
-    # bfloat16 rows: XLA adds them in float32 (4 B per element) and rounds each scatter's float32 result to bfloat16
-    # and back, a third float32 copy of the rows live with the two (jax 0.6.2 CPU buffer assignment; float16 rows
-    # stay float16 there)
+    # bfloat16 rows on a CPU: XLA:CPU adds them in float32 (4 B per element) and rounds each scatter's float32 result
+    # to bfloat16 and back, a third float32 copy of the rows live with the two (jax 0.6.2 CPU buffer assignment;
+    # float16 rows stay float16 there, and both stay 16-bit on a GPU: A100, jax 0.12.0.1, 48245485)
     rows = min((X.ROWS - 1) * S, X.ROWS_ELEMS - X.ROWS_ELEMS // X.ROWS)
-    rb, k = (4, 3) if dt == jnp.bfloat16 else (out, 2)
+    rb, k = (4, 3) if dt == jnp.bfloat16 and plat == "cpu" else (out, 2)
     return k * (1 + low) * rb + out, 0, k * rb * rows, out
 
 
