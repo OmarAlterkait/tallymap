@@ -92,15 +92,20 @@ def measure(backend, kind, deriv, S, batch=1):
             return o, b(ct)[0]
         dt = {"fx16": jnp.float16, "f16": jnp.float16, "bf16": jnp.bfloat16}.get(kind, F32)
         args = (th, xs, ks, jnp.asarray(rng.uniform(0, 1, S).astype(np.float32)).astype(dt))
+    jax.block_until_ready(args)
+    pk = (lambda: jax.devices()[0].memory_stats()["peak_bytes_in_use"]) if GPU else (lambda: 0)
+    pk0 = pk()
     c = jax.jit(f).lower(*args).compile()
     ma = c.memory_analysis()
     res = {"compiled": None if ma is None else ma.temp_size_in_bytes + ma.argument_size_in_bytes
            + ma.output_size_in_bytes - ma.alias_size_in_bytes}
     argb = sum(int(np.prod(np.shape(a))) * np.asarray(a).dtype.itemsize for a in args)
-    jax.block_until_ready(args)
     dev = jax.devices()[0]
     if dev.platform == "gpu":
         m0 = dev.memory_stats()
+        # peak_bytes_in_use is the process's: a compile that raised it (XLA:GPU's autotuner, JAX >= 0.12) hides the
+        # call's own peak.  measured() then runs this again on the cached executable.
+        res["compile_peak"] = m0["peak_bytes_in_use"] > pk0
         jax.block_until_ready(c(*args))
         res["peak"] = dev.memory_stats()["peak_bytes_in_use"] - m0["bytes_in_use"] + argb
     else:
@@ -117,14 +122,25 @@ if len(sys.argv) > 1 and sys.argv[1] == "--measure":
 
 
 def measured(backend, kind, deriv, S, batch=1):
+    """measure() in a fresh process.  The processes share a persistent compilation cache: when compiling raised
+    the device's peak memory above the call's (compile_peak), a second process loads the executable from the cache
+    (no compile, no autotuning) and measures the call alone."""
     import json
-    p = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--measure", backend, kind, deriv, str(S),
-                        str(batch)],
-                       capture_output=True, text=True, timeout=1200, env=dict(os.environ))
-    line = [ln for ln in p.stdout.splitlines() if ln.startswith("MEASURED ")]
-    if not line:
-        raise Fail(f"measurement {backend} {kind} {deriv} {S} crashed: {(p.stdout + p.stderr)[-500:]}")
-    return json.loads(line[0][9:])
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="cellbytes-cache") as cache:
+        env = dict(os.environ, JAX_COMPILATION_CACHE_DIR=cache, JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
+                   JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="0")
+        for _ in range(2):
+            p = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--measure", backend, kind, deriv,
+                                str(S), str(batch)], capture_output=True, text=True, timeout=1200, env=env)
+            line = [ln for ln in p.stdout.splitlines() if ln.startswith("MEASURED ")]
+            if not line:
+                raise Fail(f"measurement {backend} {kind} {deriv} {S} crashed: {(p.stdout + p.stderr)[-500:]}")
+            m = json.loads(line[0][9:])
+            if not m.get("compile_peak"):
+                return m
+    raise Fail(f"measurement {backend} {kind} {deriv} {S}: the device's peak memory was above the call's before the "
+               "call also with the executable loaded from the compilation cache")
 
 
 class Fail(Exception):
