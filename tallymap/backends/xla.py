@@ -302,15 +302,17 @@ def _xnorm(a, S, s=None):
 
 def _xnorm_loop(big, a, bad, ovf, n, fresh, S, s):
     """_xnorm when `big`, in place, for a large tally: -> (a, bad, ovf, n) as the lax.cond(big, carry step, identity)
-    of the small-tally path gives them, but as ONE loop of W iterations (0 when not big) that updates a word row per
-    iteration.  (XLA copies the operands of a lax.cond whose branch returns them unchanged: the accumulator, each
-    time the cond is taken that way; measured 2 accumulators per tally held under jvp, round9/cellbytes NOTES.)
-    int32 words: one carry step from the top word down (word j keeps its low 16 bits -- the top word all of them --
-    plus word j-1's signed high part; word 0 takes none): _xnorm's step.  int64 words: the full carry chain from word 0
-    up (the carry is loop state).  The top word's flag (the threshold of _xfmt) is taken at the iteration that writes
-    its final value; the value count n becomes fresh(n) at the first iteration.  The row's new words are a buffer of
-    their own (optimization_barrier) before the update: the flag and the carry read it, not the rows the update
-    replaces, which made XLA:CPU copy the whole accumulator on every iteration (1.71x the stated memory)."""
+    of the small-tally path gives them, but as ONE loop (0 iterations when not big) that updates the words in place.
+    (XLA copies the operands of a lax.cond whose branch returns them unchanged: the accumulator, each time the cond
+    is taken that way; measured 2 accumulators per tally held under jvp, round9/cellbytes NOTES.)
+    int32 words: one carry step from the top word down, a word row per iteration (word j keeps its low 16 bits -- the
+    top word all of them -- plus word j-1's signed high part; word 0 takes none): _xnorm's step.  int64 words: the
+    full carry chain from word 0 up, W - 1 iterations, iteration j writing rows j and j + 1 at once (row j's low D
+    bits, row j + 1 plus row j's carry), so no carry is loop state.  The top word's flag (the threshold of _xfmt) is
+    taken at the iteration that writes its final value, read back from the updated rows; the value count n becomes
+    fresh(n) at the first iteration.  Every read of the accumulator feeds the update that replaces it: a read that
+    did not (the flag, a carry kept as loop state) made XLA:CPU copy the whole accumulator on every iteration (1.71x
+    the stated memory; an optimization_barrier does not prevent it on JAX 0.6.2)."""
     W, D, dt, _, _, lim = _xfmt(s)
     m = dt((1 << D) - 1)
     lead = a.shape[:-1]
@@ -322,24 +324,20 @@ def _xnorm_loop(big, a, bad, ovf, n, fresh, S, s):
         return lax.dynamic_index_in_dim(w, j, axis=ax, keepdims=False)
 
     def body(i, c):
-        w, bad, ovf, n, cy = c
+        w, bad, ovf, n = c
         if i32:                                       # top down: row j from rows j and j - 1 (both not yet updated)
-            j = W - 1 - i
+            j, fin = W - 1 - i, i == 0                # (fin: the top word's final value is written)
             cur, prev = row(w, j), jnp.where(j > 0, row(w, jnp.maximum(j - 1, 0)), dt(0))
-            new = lax.optimization_barrier(jnp.where(j == W - 1, cur, cur & m) + (prev >> D))
-            fin = i == 0                              # (the top word's final value)
-        else:                                         # bottom up with the carry cy
-            j = i
-            t = lax.optimization_barrier(row(w, j) + cy)
-            new = jnp.where(j == W - 1, t, t & m)
-            cy = t >> D
-            fin = i == W - 1
-        w = lax.dynamic_update_index_in_dim(w, new, j, axis=ax)
-        f = fin & ((new >= lim) | (new <= -lim)) & ~bad
-        return (w, bad | f, ovf + jnp.sum(f.astype(jnp.int32), dtype=jnp.int32),
-                jnp.where(i == 0, fresh(n), n), cy)
-    cy0 = jnp.zeros(() if i32 else lead + (S,), dt)
-    w, bad, ovf, n, _ = lax.fori_loop(0, jnp.where(big, W, 0), body, (w, bad, ovf, n, cy0))
+            w = lax.dynamic_update_index_in_dim(w, jnp.where(j == W - 1, cur, cur & m) + (prev >> D), j, axis=ax)
+        else:                                         # bottom up: rows i, i + 1 <- (low bits, + the carry)
+            j, fin = W - 1, i == W - 2
+            two = lax.dynamic_slice_in_dim(w, i, 2, axis=ax)
+            t, nxt = two[..., 0], two[..., 1]
+            w = lax.dynamic_update_slice_in_dim(w, jnp.stack([t & m, nxt + (t >> D)], axis=-1), i, axis=ax)
+        top = row(w, j)                               # (read back: no reader of the replaced rows after the update)
+        f = fin & ((top >= lim) | (top <= -lim)) & ~bad
+        return (w, bad | f, ovf + jnp.sum(f.astype(jnp.int32), dtype=jnp.int32), jnp.where(i == 0, fresh(n), n))
+    w, bad, ovf, n = lax.fori_loop(0, jnp.where(big, W if i32 else W - 1, 0), body, (w, bad, ovf, n))
     return w.reshape(a.shape), bad, ovf, n
 
 
