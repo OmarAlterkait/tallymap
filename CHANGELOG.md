@@ -4,7 +4,10 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
-## Unreleased
+## 0.9.2 - 2026-12-01
+
+Tested: the full suite on JAX 0.6.2 (CPU) and 0.12.0.1 (CPU, Python 3.12, as CI's `full` job), and the records and
+cellbytes suites on an A100 (JAX 0.6.2). A patch release: no API change.
 
 ### Fixed
 
@@ -12,12 +15,29 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
   memory on the xla backend, nor a Records output's (whose float fields are such sums). Its partial rows past the
   first, (R - 1) S elements with R = min(ROWS, ROWS_ELEMS // S), were bounded by ROWS_ELEMS - S alone: about 134 MB
   per float32 tally at any size. They are now bounded by min((ROWS - 1) S, ROWS_ELEMS - ROWS_ELEMS / ROWS), the
-  largest value at or below S (the fixed term holds for every count up to the given one), unchanged from 2^18 cells
-  up. A 256-slot Records launch of `{int32, float32}` on the CPU: 231.5 MB stated before, 17.0 MB now, 0.9 MB
-  measured; lumen's 6-field record: 876 MB before, 17.6 MB now, which had refused every launch on a CI runner with
-  1.5 GB available. Results are unchanged (the statement only). The stated bound stays at or above the measured peak
-  from 2^8 to 2^23 slots, forward and jvp, on the CPU and an A100; `tests/cellbytes.py` checks small Records
-  capacities on every backend (its own fixed term within 3x the measured + 16 MiB).
+  largest value at or below S (the fixed term holds for every count up to the given one; the total stays
+  non-decreasing in S), unchanged from 2^18 cells up. The statement only: no result changes.
+
+  | Records launch, xla backend, CPU | stated before | stated now | measured |
+  |---|---|---|---|
+  | `{int32, float32}`, 256 slots, forward | 231.5 MB | 17.0 MB | 0.9 MB |
+  | `{int32, float32}`, 256 slots, jvp | 446.3 MB | 17.2 MB | 1.1 MB |
+  | `{int32, float32}`, 2^14 slots, forward | 232.2 MB | 30.9 MB | 9.6 MB |
+  | lumen's 6-field deposit record, fixed term | 875.8 MB | 17.6 MB | |
+
+  lumen sized its deposit records from this statement, so a CPU run with 1.5 to 1.7 GB available (GitHub's 16 GB
+  runner, four test workers) was refused outright (RecordsUnknown: 0 slots in a 0.74 to 0.86 GB share); 131072
+  slots fit that share now. The stated total stays at or above the measured peak from 2^8 to 2^23 slots, forward and
+  jvp, on the CPU and an A100. `tests/cellbytes.py` checks small Records capacities on every backend: the stated
+  memory bounds the measured, and the output's own fixed term (beside the launch's) is within 3x it + 16 MiB (0.9.1
+  fails it on the xla backend).
+
+### Known issues
+
+- A Records output's float fields still allocate the xla backend's partial rows (up to 64 rows of S cells, which a
+  record never sums into: each slot is written once), now stated correctly: about 67 MB per float32 field at 2^18
+  slots. Giving Records fields no partial rows would free that memory; it changes the compiled program, so it waits
+  for a release with a bitwise check of the Records suite.
 
 ## 0.9.1 - 2026-11-30
 
