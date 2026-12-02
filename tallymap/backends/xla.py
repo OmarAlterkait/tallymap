@@ -308,7 +308,9 @@ def _xnorm_loop(big, a, bad, ovf, n, fresh, S, s):
     int32 words: one carry step from the top word down (word j keeps its low 16 bits -- the top word all of them --
     plus word j-1's signed high part; word 0 takes none): _xnorm's step.  int64 words: the full carry chain from word 0
     up (the carry is loop state).  The top word's flag (the threshold of _xfmt) is taken at the iteration that writes
-    its final value; the value count n becomes fresh(n) at the first iteration."""
+    its final value; the value count n becomes fresh(n) at the first iteration.  The row's new words are a buffer of
+    their own (optimization_barrier) before the update: the flag and the carry read it, not the rows the update
+    replaces, which made XLA:CPU copy the whole accumulator on every iteration (1.71x the stated memory)."""
     W, D, dt, _, _, lim = _xfmt(s)
     m = dt((1 << D) - 1)
     lead = a.shape[:-1]
@@ -324,11 +326,11 @@ def _xnorm_loop(big, a, bad, ovf, n, fresh, S, s):
         if i32:                                       # top down: row j from rows j and j - 1 (both not yet updated)
             j = W - 1 - i
             cur, prev = row(w, j), jnp.where(j > 0, row(w, jnp.maximum(j - 1, 0)), dt(0))
-            new = jnp.where(j == W - 1, cur, cur & m) + (prev >> D)
+            new = lax.optimization_barrier(jnp.where(j == W - 1, cur, cur & m) + (prev >> D))
             fin = i == 0                              # (the top word's final value)
         else:                                         # bottom up with the carry cy
             j = i
-            t = row(w, j) + cy
+            t = lax.optimization_barrier(row(w, j) + cy)
             new = jnp.where(j == W - 1, t, t & m)
             cy = t >> D
             fin = i == W - 1
@@ -529,20 +531,20 @@ PAIR_LIM = 1 << 62      # a fixed-point pair's high word at or past this flags i
 
 def _wnorm(a, bad, ovf, f, S, lead):
     """the wrap guard of a fixed-point pair accumulator a [*lead, 2S] (_wide) at the bins f a chunk is about to add
-    into (f [M]: bin indices, S = dropped), -> (bad, ovf).  A chunk adds at most XNORM values, each below 2^32 to a
-    low word and below 2^31 in magnitude to a high word, so a word below PAIR_LIM = 2^62 before the chunk cannot wrap
-    in it; a touched bin with a word at or past PAIR_LIM is flagged (NaN; ovf counts the chunk's values into a newly
-    flagged bin).  So a bin is exact or NaN, never wrapped: exact up to at least 2^30 emits (2^62 / 2^32), NaN past
-    where its low word reaches 2^62.  The bins are only read (a gather of M values per row), never written: a carry
-    step that writes them back before the add held a copy of the accumulator under jvp (68 B per cell against 38 at
-    2^23 cells, x64, 46202160; this guard 42, 46202877)."""
+    into (f [M]: bin indices, S = dropped), -> (bad, ovf, top: the flagged bins among f [*lead, M]).  A chunk adds at
+    most XNORM values, each below 2^32 to a low word and below 2^31 in magnitude to a high word, so a word below
+    PAIR_LIM = 2^62 before the chunk cannot wrap in it; a touched bin with a word at or past PAIR_LIM is flagged
+    (NaN; ovf counts the chunk's values into a newly flagged bin).  So a bin is exact or NaN, never wrapped: exact up
+    to at least 2^30 emits (2^62 / 2^32), NaN past where its low word reaches 2^62.  The bins are only read (a gather
+    of M values per row), never written: a carry step that writes them back before the add held a copy of the
+    accumulator under jvp (68 B per cell against 38 at 2^23 cells, x64, 46202160; this guard 42, 46202877)."""
     w = a.reshape(tuple(lead) + (2, S))
     ok = f < S
     fi = jnp.clip(f, 0, S - 1)
     lo, hi = jnp.take(w[..., 0, :], fi, axis=-1), jnp.take(w[..., 1, :], fi, axis=-1)
     top = ((lo >= PAIR_LIM) | (hi >= PAIR_LIM) | (hi <= -PAIR_LIM)) & ok
     ovf = ovf + jnp.sum((top & ~jnp.take(bad, fi, axis=-1)).astype(jnp.int32), dtype=jnp.int32)
-    return bad.at[..., jnp.where(ok, f, S)].max(top, mode="drop"), ovf
+    return bad.at[..., jnp.where(ok, f, S)].max(top, mode="drop"), ovf, top
 
 
 def _wide(a, s):
@@ -664,7 +666,12 @@ def _emit(st, t, idx, val):
         M = int(f.shape[-1])
         for c0 in range(0, M, XNORM):
             fc, vc = f[c0:c0 + XNORM], v[..., c0:c0 + XNORM]
-            st.bad[k], st.ovf = _wnorm(a, st.bad[k], st.ovf, fc, S, L)
+            st.bad[k], st.ovf, top = _wnorm(a, st.bad[k], st.ovf, fc, S, L)
+            # CPU: the add reads the guard, so it runs after the guard's gather.  Without that dependency XLA:CPU
+            # copies the accumulator for every chunk (2.0-2.6x the stated memory, x64).  A flagged bin is NaN, so
+            # its adds do not matter.  (A GPU makes no copy, and this form costs it 1.75x: not there.)
+            if st.target == "cpu":
+                vc = jnp.where(top, jnp.zeros((), vc.dtype), vc)
             hl = jnp.concatenate([jnp.zeros(fc.shape, jnp.int32), jnp.ones(fc.shape, jnp.int32)])
             a = a.reshape(tuple(L) + (2, S)).at[..., hl, jnp.concatenate([fc, fc])].add(
                 jnp.concatenate([vc & jnp.int64(0xFFFFFFFF), vc >> 32], axis=-1), mode="drop").reshape(a.shape)

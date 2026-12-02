@@ -123,11 +123,12 @@ def _model(output, backend, derivative, S, plat, x64):
     """(bytes per cell, readout bytes (one tally at a time), fixed bytes held) of one output with S cells."""
     from ._api import Records
     rec = isinstance(output, Records)
-    per, read, held, outs, cts, words, pair = 0.0, 0, 0, 0, 0, False, False
+    per, read, held, outs, cts, words, pair, both = 0.0, 0, 0, 0, 0, False, False, False
     for dt, kind in _tallies(output):
         if backend == "xla":
             b, r, h, o = _xla(dt, kind, S, plat, x64)
             words = words or r > 0
+            both = both or words or (kind == "fixed" and x64)     # (a jvp: both outputs held at the readouts)
             pair = pair or (kind == "fixed" and (x64 or derivative == "grad"))   # (fixed32: under grad, 46130818)
         else:
             (b, o), r, h = _kernel(dt, kind), 0, 0
@@ -138,8 +139,8 @@ def _model(output, backend, derivative, S, plat, x64):
         held += n * h
         outs += n * o
         cts += o if _isfloat(dt) else 0
-    if derivative == "jvp" and words:
-        per += outs                                           # (xla digit words: both outputs held at the readouts)
+    if derivative == "jvp" and both:
+        per += outs                       # (xla digit words, the x64 int64 pair: both outputs held at the readouts)
     if derivative == "vjp":
         per += cts                                            # (the cotangent, an input, is live during the forward)
     if derivative == "grad" and not rec:                      # the reverse launch holds the output and its cotangent

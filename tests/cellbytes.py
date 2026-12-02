@@ -39,10 +39,12 @@ MN, MK = 1 << 14, 8                           # the measured toy: items x emits 
 
 def _out(kind, S):
     return {"exact": lambda: tm.Sum((S,), F32, fixed_point=True), "f32": lambda: tm.Sum((S,), F32),
+            "hot": lambda: tm.Sum((S,), F32, fixed_point=True),
             "i32": lambda: tm.Sum((S,), jnp.int32),
             "fxi32": lambda: tm.Sum((S,), jnp.int32, fixed_point=True, scale=2.0 ** 10),
             "fx16": lambda: tm.Sum((S,), jnp.float16, fixed_point=True, scale=2.0 ** 10),
             "bf16": lambda: tm.Sum((S,), jnp.bfloat16), "f16": lambda: tm.Sum((S,), jnp.float16),
+            "fx64": lambda: tm.Sum((S,), jnp.float64, fixed_point=True, scale=2.0 ** 20),
             "rec": lambda: tm.Records({"s": jnp.int32, "t": F32}, capacity=S)}[kind]()
 
 
@@ -65,6 +67,8 @@ def measure(backend, kind, deriv, S, batch=1):
     def item(t, x, k, th):
         for j in range(MK):
             idx = (k * 7919 + j * 104729) % S
+            if kind == "hot":                 # (4 bins take 2^15 values each: the digit words' carry step runs)
+                idx = idx & 3
             v = x * th + F32(0.37) * j
             t = t.append("Q", {"s": idx, "t": v}) if kind == "rec" else t.add("Q", idx, (idx & 7) if isint else v)
         return t
@@ -90,7 +94,7 @@ def measure(backend, kind, deriv, S, batch=1):
         def f(th, x, k, ct):
             o, b = jax.vjp(lambda th: get(v(x, k, th)), th)
             return o, b(ct)[0]
-        dt = {"fx16": jnp.float16, "f16": jnp.float16, "bf16": jnp.bfloat16}.get(kind, F32)
+        dt = {"fx16": jnp.float16, "f16": jnp.float16, "bf16": jnp.bfloat16, "fx64": jnp.float64}.get(kind, F32)
         args = (th, xs, ks, jnp.asarray(rng.uniform(0, 1, S).astype(np.float32)).astype(dt))
     jax.block_until_ready(args)
     pk = (lambda: jax.devices()[0].memory_stats()["peak_bytes_in_use"]) if GPU else (lambda: 0)
@@ -180,9 +184,11 @@ def bitwise(a, b):
 DER = ("forward", "jvp", "grad", "vjp")
 MCFG = {"auto": [("exact", d) for d in DER] + [("f32", d) for d in DER]
         + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER],
-        "xla": [("exact", d) for d in DER] + [("f32", d) for d in DER] + [("fx16", d) for d in DER]
+        "xla": [("exact", d) for d in DER] + [("hot", "forward"), ("hot", "jvp")] + [("f32", d) for d in DER]
+        + [("fx16", d) for d in DER]
         + [("bf16", d) for d in DER] + [("f16", d) for d in DER]
-        + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER]}
+        + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER]
+        + ([("fx64", d) for d in DER] if X64 else [])}
 MARGIN, SLACK = 1.3, 16 << 20      # slope x cells <= MARGIN x measured + SLACK; measured <= total + SLACK
 # (xla plain float sums, Records: partial rows and canonical copies whose holding XLA schedules differently per
 # size, platform and jax version: 2x - 3x)
@@ -197,10 +203,9 @@ def _(b):
         m = measured(b, kind, d, S)
         om = tm.output_memory(_out(kind, S), b, None if d == "forward" else d)
         api = om.total(S)
-        got = [m["peak"]] + ([m["compiled"]] if GPU and m["compiled"] is not None else [])
-        if not m["peak"] and m["compiled"] is not None:      # (CPU: the high-water mark did not rise: unmeasured)
-            got = [m["compiled"]]
-        hi = max(got)
+        # (the compiled analysis too on a CPU: it holds the buffers of every branch, also one the toy's data does
+        # not take, such as the digit words' carry step without "hot")
+        hi = max([m["peak"]] + ([m["compiled"]] if m["compiled"] is not None else []))
         # the bound holds (measured <= per_cell S + fixed), and its slope is tight (per_cell S <= MARGIN measured)
         ok = hi <= api + SLACK and om.per_cell * S <= LOOSE.get((b, kind), MARGIN) * hi + SLACK
         rows.append(f"{kind}/{d}/{S}: api {api / S:.1f} meas {hi / S:.1f}")
