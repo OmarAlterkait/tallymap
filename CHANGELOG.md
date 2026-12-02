@@ -34,8 +34,8 @@ announced for 0.10 (`TALLYMAP_CUDA_CACHE`, `min_blocks_per_sm`) wait for 0.10.
 - `rev_checkpoints='auto'` spelled out built a different adjoint from leaving it unset (it skipped the GPU
   local-memory fit and the second order's buffer size). Both are now the same program.
 - Memory statements (`output_memory`, `cell_bytes`, `call_memory`, `max_cells`):
-  - bfloat16 was sized as a non-float on the xla backend (no tangent, no cotangent): 8-11x under the measured peak
-    on the CPU. It is a float now; on the CPU its partial rows are XLA:CPU's float32 buffers.
+  - bfloat16 was sized as a non-float on the xla backend (one row, no tangent, no cotangent). It is a float now,
+    sized as float16 is (see Known issues for the CPU).
   - The xla backend's x64 fixed-point pair, on the CPU, made XLA copy the accumulator per chunk (the 0.9.1 known
     issue: a float16 Sum at 2^23 cells held 52 B per cell, stated 22). The chunk's values now go through the
     wrap guard's result, which orders the scatter after the guard's read: 20.1-20.4 B measured. On a GPU the old
@@ -77,13 +77,17 @@ except the integer readout's clamp.
 
 - `tests/cellbytes.py` measures the call, not the compile: on JAX 0.12 the GPU autotuner's scratch at compile
   (100-160 MB) was charged to the call. When compiling raised the peak, it measures again in a fresh process that
-  loads the executable from a persistent compilation cache. It also covers bfloat16 and float16 plain sums, a Sum
+  loads the executable from a persistent compilation cache. It also covers float16 plain sums, a Sum
   whose carry loop runs, x64 float64 fixed point, and compares the CPU's compiled memory analysis too.
 
 ### Known issues
 
 - The 0.9.1 known issue (x64 fixed point on the xla backend, CPU) is fixed; the 0.9.2 one (Records fields' partial
   rows on the xla backend) remains.
+- xla backend on a CPU: a bfloat16 Sum's memory statement depends on whether XLA:CPU upcasts it on that machine.
+  Where it does (measured on an EPYC 7713 with JAX 0.6.2: float32 partial rows and a third float32 copy), it is
+  under-stated: 26-32 B per cell measured at 2^23 cells, 16-18 stated; on other CPUs (GitHub's runner, JAX 0.12) it
+  holds 7-13. To be fixed properly in a later release; `tests/cellbytes.py` does not cover bfloat16 meanwhile.
 - xla backend with `jax_enable_x64`, on a GPU, JAX 0.6.2: the jvp of a fixed-point Sum of a float dtype other than
   float32 holds two more copies of the int64 pair (a float64 Sum at 2^23 cells: 84 B per cell measured on an A100,
   70 stated; 60 on JAX 0.12). The CPU's fix (above) removes them but was 1.75x slower on a GPU, so it is not used
