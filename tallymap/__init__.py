@@ -44,7 +44,7 @@ def clear_caches():
     jax.clear_caches()
 
 
-__version__ = "0.9.2"
+__version__ = "0.10.0"
 _check_jax_version()       # one warning at import, only when JAX is newer than the newest tested version
 __all__ = ["vmap", "Sum", "Queue", "Records", "Result", "Tally", "reference", "diagnostics", "history",
            "supported_primitives", "TallyError", "UnsupportedError", "TESTED_JAX", "cell_bytes", "max_cells",
