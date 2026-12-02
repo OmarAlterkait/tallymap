@@ -4,16 +4,16 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
-## 0.10.0 - 2026-12-02
+## 0.9.3 - 2026-12-02
 
 Tested: the full suite with and without `--x64` on JAX 0.6.2 and 0.12.0.1, on CPU, A100 and H200, and CI's lint
 and quick jobs (Python 3.10 with JAX 0.6.2, Python 3.12 with 0.12.0.1). All pass except `tests/cellbytes.py` with
 `--x64` on a GPU (Known issues, below).
 
-A minor release: it adds `tm.clear_caches()`, turns three silent wrong results into errors (a 64-bit output
-without x64, an uneven sharded split, an input table past 2^31 elements), and completes the two removals 0.9
-announced for 0.10 (`TALLYMAP_CUDA_CACHE`, `min_blocks_per_sm`). A program that ran correctly on 0.9.2 gives the
-same results, unless it passes `min_blocks_per_sm` or relies on `TALLYMAP_CUDA_CACHE`.
+A patch release of fixes. Three silent wrong results now raise instead (a 64-bit output without x64, an uneven
+sharded item split, an input table past 2^31 elements); one function is added, `tm.clear_caches()` (additive:
+nothing existing changes). A program that ran correctly on 0.9.2 gives the same results. The two removals 0.9
+announced for 0.10 (`TALLYMAP_CUDA_CACHE`, `min_blocks_per_sm`) wait for 0.10.
 
 ### Fixed
 
@@ -41,35 +41,32 @@ same results, unless it passes `min_blocks_per_sm` or relies on `TALLYMAP_CUDA_C
     wrap guard's result, which orders the scatter after the guard's read: 20.1-20.4 B measured. On a GPU the old
     form stays (this form was 1.75x slower there on an A100); see Known issues.
   - The xla backend's carry loop for a large digit-word Sum (exact, or int32-word fixed point) copied the
-    accumulator on every iteration: a reader of the rows being replaced (the top word's flag, the carry kept as loop
-    state) was not ordered before the in-place update. Every read now feeds the update (the flag is read back; with
-    x64, an iteration writes a word row and the next one's carry together). CPU, carry running, B per cell: 178 ->
-    99 at 2^23-2^24 (stated 104-115), and with x64 231 -> 158 at 2^21, on JAX 0.6.2 and 0.12. The x64 exact Sum's
-    statement on the CPU had included that copy and is measured again: 111.6 B per cell at 2^23 (164.6 before),
-    98.3 measured.
+    accumulator on every iteration on the CPU: a reader of the rows being replaced (the top word's flag, the carry
+    kept as loop state) was not ordered before the in-place update. On the CPU the flag is now read back from the
+    updated rows; with x64 an iteration writes a word row and the next one's carry together, on every platform (no
+    carry in the loop state). CPU, carry running, B per cell: 178 -> 99 at 2^23-2^24 (stated 104-115), and with x64
+    231 -> 158 at 2^21, on JAX 0.6.2 and 0.12; on an A100 with x64 101-102 -> 93-94 at 2^23. A GPU keeps the int32
+    words' flag as it was (it made no copy there, and the read-back cost it 20 %). The x64 exact Sum's statement on
+    the CPU had included the copy and is measured again: 111.6 B per cell at 2^23 (164.6 before), 98.3 measured.
   - The jvp of an x64 fixed-point Sum now counts both outputs held at the readout.
 - The diagnostics history kept the arrays an item closed over alive (on JAX 0.12 through the jaxpr object). It now
   holds their shapes and dtypes and a weak reference to the jaxpr.
-
-### Removed
-
-- `TALLYMAP_CUDA_CACHE` (the cache's name before 0.7.0, deprecated in 0.9.1) is ignored: set `TALLYMAP_CACHE`. Its
-  0.9.x warning was a `DeprecationWarning` attributed to tallymap's own frame, which Python's default filters hide,
-  so few users saw it.
-- `min_blocks_per_sm` (removed in 0.9.0, ignored with a warning since) raises, as any unknown option does; both the
-  call and the decorator form raise at the `tm.vmap` call.
+- `TALLYMAP_CUDA_CACHE`'s deprecation warning was a `DeprecationWarning` attributed to tallymap's own frame, which
+  Python's default filters hide. It is a `FutureWarning` now, shown by default. The variable still works; from 0.10
+  it is ignored.
 
 ### Speed
 
-xla backend on the CPU, ms per call, median of 3 interleaved rounds on an exclusive EPYC 7713 node, 2^18 items of 16
-emits into 2^22 bins, 0.9.2 -> 0.10.0 (the two memory fixes above), JAX 0.6.2 / 0.12.0.1: an exact Sum whose carry
-loop runs, without x64, 21,299 -> 8,472 / 20,448 -> 8,318; a float16 fixed-point Sum with x64 877 -> 631 / 689 -> 481;
-a float64 one 782 -> 539 / 629 -> 425; the other Sums within 4 %, except the x64 exact Sum on 0.12.0.1 (652 -> 704,
-the rounds overlapping). The kernel backend's generated code is unchanged except the integer readout's clamp.
+xla backend, ms per call, median of 5 interleaved rounds, 2^18 items of 16 emits into 2^22 bins, 0.9.2 -> 0.9.3
+(the two memory fixes above), JAX 0.6.2 / 0.12.0.1. CPU (an exclusive EPYC 7713 node): an exact Sum whose carry
+loop runs, without x64, 21,080 -> 8,399 / 20,582 -> 8,981; a float16 fixed-point Sum with x64 858 -> 643 / 703 ->
+492; a float64 one 793 -> 539 / 603 -> 389; the other Sums within 4 % (an unchanged plain Sum included). A100: the
+same within 1 % without x64; with x64 an exact Sum 3-8 % faster. The kernel backend's generated code is unchanged
+except the integer readout's clamp.
 
 ### Added
 
-- `tm.clear_caches()`: frees tallymap's caches (item programs, eager launches, loaded kernels, the diagnostics
+- `tm.clear_caches()` (additive; nothing else in the API changes): frees tallymap's caches (item programs, eager launches, loaded kernels, the diagnostics
   history) and calls `jax.clear_caches()`. A cached program keeps the arrays its item closed over alive, up to 64
   programs, 64 eager launches and 256 kernels.
 - `docs/api.md`: every public name, signature, option and `stats` key; `tests/edge.py` checks it against the

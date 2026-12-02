@@ -23,8 +23,8 @@ JAX versions are `tm.TESTED_JAX`, the tested GPUs are in `docs/maintenance.md`.
 ## Install
 
 ```
-pip install "tallymap @ git+https://github.com/OmarAlterkait/tallymap@v0.10.0"         # CPU
-pip install "tallymap[cuda] @ git+https://github.com/OmarAlterkait/tallymap@v0.10.0"   # + JAX's CUDA 12 plugin
+pip install "tallymap @ git+https://github.com/OmarAlterkait/tallymap@v0.9.3"         # CPU
+pip install "tallymap[cuda] @ git+https://github.com/OmarAlterkait/tallymap@v0.9.3"   # + JAX's CUDA 12 plugin
 ```
 
 Pin a tag: until 1.0 a minor release may change the API (`CHANGELOG.md` lists every change). The C++ compiler

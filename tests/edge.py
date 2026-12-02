@@ -3318,7 +3318,7 @@ def _(b):
     for k in out:
         f = tm.vmap(item[k], outputs=out[k], in_axes=(0, None), backend=b)
         g = lambda th: jax.grad(lambda th: get[k](f(xs, th)))(th)
-        if not jax.config.jax_enable_x64:       # (JAX 0.12.1, kernel backend: a silent zero gradient before 0.10.0)
+        if not jax.config.jax_enable_x64:       # (JAX 0.12.1, kernel backend: a silent zero gradient before 0.9.3)
             raises(TypeError, lambda: f(xs, F(1.0)), contains="jax_enable_x64")
             raises(TypeError, lambda: g(F(1.0)), contains="jax_enable_x64")
             got.append(f"{k} raises")
@@ -3333,7 +3333,7 @@ def _(b):
     big, I = 2 ** 31 + 1, jax.ShapeDtypeStruct((4,), jnp.int32)
     T8 = jax.ShapeDtypeStruct((big,), jnp.int8)
     rd = lambda t, i, T: t.add("Q", 0, T[i].astype(F))
-    msg = "at most 2^31 elements"            # (its offsets wrapped: zeros on a GPU, a segfault on a CPU, before 0.10.0)
+    msg = "at most 2^31 elements"            # (its offsets wrapped: zeros on a GPU, a segfault on a CPU, before 0.9.3)
     raises(tm.UnsupportedError, lambda: jax.jit(V(rd, b, in_axes=(0, None))).lower(I, T8), msg)        # broadcast
     raises(tm.UnsupportedError, lambda: jax.jit(V(lambda t, T: t.add("Q", 0, T[-1].astype(F)), b)).lower(
         jax.ShapeDtypeStruct((1, big), jnp.int8)), msg)                                                 # mapped
@@ -3438,7 +3438,7 @@ def _(b):
     if got[None] != "RESULT [8.]":
         raise Fail(f"workers granted: {got[None]} (want RESULT [8.])")
     if not got["1"].startswith("RAISE") or "granted no worker" not in got["1"]:
-        raise Fail(f"OMP_THREAD_LIMIT=1: {got['1'][:300]} (want the error; before 0.10.0 it ran on the caller's stack)")
+        raise Fail(f"OMP_THREAD_LIMIT=1: {got['1'][:300]} (want the error; before 0.9.3 it ran on the caller's stack)")
     return "8 items on the workers; one thread granted: the error"
 
 
