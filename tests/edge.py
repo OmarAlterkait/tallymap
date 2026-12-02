@@ -3329,6 +3329,46 @@ def _(b):
     return "refused past 2^31 (broadcast, mapped, two closed-over kinds); 2^31 exactly reads right"
 
 
+_T41 = r"""
+import sys, threading
+import jax, jax.numpy as jnp, numpy as np, tallymap as tm
+from jax import lax
+M = 1 << 14                          # 16 local arrays of 64 KB: a frame the 512 KB calling thread cannot hold
+def item(t, x):
+    bufs = lax.fori_loop(0, 8, lambda i, bs: tuple(b.at[(i * 31 + k) % M].add(x) for k, b in enumerate(bs)),
+                         tuple(jnp.zeros((M,), jnp.float32) for _ in range(16)))
+    return t.add("Q", 0, sum(b[k % M] for k, b in enumerate(bufs)) * 0 + 1.0)
+out = {}
+def call():
+    try:
+        out["r"] = "RESULT %s" % np.asarray(tm.vmap(item, outputs={"Q": tm.Sum((1,))})(jnp.ones(8)).outputs["Q"])
+    except Exception as e:
+        out["r"] = "RAISE %s" % str(e).replace("\n", " ")[:600]
+threading.stack_size(1 << 19)
+th = threading.Thread(target=call); th.start(); th.join()
+print(out["r"])
+"""
+
+
+@case("host kernel: a caller whose stack is too small and a one-thread OpenMP team raise (never run on it)", ["auto"])
+def _(b):
+    import subprocess
+    got = {}
+    for lim in (None, "1"):          # (libgomp reads OMP_THREAD_LIMIT and OMP_STACKSIZE when it loads: a new process)
+        env = dict(os.environ, JAX_PLATFORMS="cpu", OMP_STACKSIZE="64M")
+        env.pop("OMP_THREAD_LIMIT", None)
+        if lim:
+            env["OMP_THREAD_LIMIT"] = lim
+        r = subprocess.run([sys.executable, "-c", _T41], capture_output=True, text=True, timeout=600, env=env)
+        got[lim] = next((ln for ln in r.stdout.splitlines() if ln.startswith(("RESULT", "RAISE"))),
+                        f"exit {r.returncode}: {r.stderr[-300:]}")
+    if got[None] != "RESULT [8.]":
+        raise Fail(f"workers granted: {got[None]} (want RESULT [8.])")
+    if not got["1"].startswith("RAISE") or "granted no worker" not in got["1"]:
+        raise Fail(f"OMP_THREAD_LIMIT=1: {got['1'][:300]} (want the error; before 0.9.3 it ran on the caller's stack)")
+    return "8 items on the workers; one thread granted: the error"
+
+
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",
       jax.devices()[0].device_kind)
 for n, b, m in RES:
