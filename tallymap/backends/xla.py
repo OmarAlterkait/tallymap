@@ -310,10 +310,10 @@ def _xnorm_loop(big, a, bad, ovf, n, fresh, S, s):
     full carry chain from word 0 up, W - 1 iterations, iteration j writing rows j and j + 1 at once (row j's low D
     bits, row j + 1 plus row j's carry), so no carry is loop state.  The top word's flag (the threshold of _xfmt) is
     taken at the iteration that writes its final value, read back from the updated rows; the value count n becomes
-    fresh(n) at the first iteration.  Every read of the accumulator feeds the update that replaces it, and with int32
-    words the flag the next scatter (_emit drops emits into a flagged bin): a read that did not (the flag, a carry
-    kept as loop state) made XLA copy the whole accumulator on every iteration (1.71x the stated memory on the CPU;
-    an optimization_barrier does not prevent it on JAX 0.6.2, nor the read-back alone on a GPU with JAX 0.12)."""
+    fresh(n) at the first iteration.  Every read of the accumulator feeds the update that replaces it, and on a GPU
+    with int32 words the flag the next scatter (_emit drops emits into a flagged bin): a read that did not (the flag,
+    a carry kept as loop state) made XLA copy the whole accumulator on every iteration (1.71x the stated memory on
+    the CPU; an optimization_barrier does not prevent it on JAX 0.6.2, nor the read-back alone on a GPU)."""
     W, D, dt, _, _, lim = _xfmt(s)
     m = dt((1 << D) - 1)
     lead = a.shape[:-1]
@@ -640,9 +640,10 @@ def _emit(st, t, idx, val):
             live = jnp.broadcast_to(fc < S, ok.shape)
             st.ovf = st.ovf + jnp.sum((~ok & live).astype(jnp.int32), dtype=jnp.int32)
             st.bad[k] = st.bad[k].at[..., fc].max(~ok, mode="drop")
-            if dt32:    # a flagged bin reads NaN whatever its words hold: its emits are dropped, which also orders
-                # this scatter after the carry step's read of the top word (the flag), so XLA:GPU (JAX 0.12) updates
-                # int32 words in place.  (int64 words need no such order, and the gather costs them 8-13 % with x64.)
+            if dt32 and st.target != "cpu":     # a flagged bin reads NaN whatever its words hold: its emits are
+                # dropped, which also orders this scatter after the carry step's read of the top word (the flag), so
+                # XLA:GPU updates int32 words in place (without it: 66 B per cell, 53.8 stated, an fx16 Sum on an
+                # H200 or A100).  XLA:CPU and int64 words need no such order, and the gather costs the CPU 4-13 %.
                 ok = ok & ~st.bad[k][..., jnp.clip(fc, 0, S - 1)]
             fK = jnp.concatenate([fc] * K)
             fb = jnp.where(jnp.concatenate([ok] * K, axis=-1) & (fK < S), fK, S)     # (dropped: bin S, out of range)
