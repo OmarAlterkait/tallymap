@@ -309,10 +309,11 @@ def _xnorm_loop(big, a, bad, ovf, n, fresh, S, s):
     top word all of them -- plus word j-1's signed high part; word 0 takes none): _xnorm's step.  int64 words: the
     full carry chain from word 0 up, W - 1 iterations, iteration j writing rows j and j + 1 at once (row j's low D
     bits, row j + 1 plus row j's carry), so no carry is loop state.  The top word's flag (the threshold of _xfmt) is
-    taken at the iteration that writes its final value, read back from the updated rows; the value count n becomes
-    fresh(n) at the first iteration.  Every read of the accumulator feeds the update that replaces it: a read that
-    did not (the flag, a carry kept as loop state) made XLA:CPU copy the whole accumulator on every iteration (1.71x
-    the stated memory; an optimization_barrier does not prevent it on JAX 0.6.2)."""
+    taken after the loop, from its result; the value count n becomes fresh(n) when the loop runs.  Every read of the
+    accumulator inside the loop feeds the update that replaces it: a read that did not (the flag, a carry kept as loop
+    state) made XLA copy the whole accumulator on every iteration (1.71x the stated memory on the CPU; an
+    optimization_barrier does not prevent it on JAX 0.6.2, and the flag read back after the update made XLA:GPU copy it
+    on JAX 0.12)."""
     W, D, dt, _, _, lim = _xfmt(s)
     m = dt((1 << D) - 1)
     lead = a.shape[:-1]
@@ -323,21 +324,19 @@ def _xnorm_loop(big, a, bad, ovf, n, fresh, S, s):
     def row(w, j):
         return lax.dynamic_index_in_dim(w, j, axis=ax, keepdims=False)
 
-    def body(i, c):
-        w, bad, ovf, n = c
+    def body(i, w):
         if i32:                                       # top down: row j from rows j and j - 1 (both not yet updated)
-            j, fin = W - 1 - i, i == 0                # (fin: the top word's final value is written)
+            j = W - 1 - i
             cur, prev = row(w, j), jnp.where(j > 0, row(w, jnp.maximum(j - 1, 0)), dt(0))
-            w = lax.dynamic_update_index_in_dim(w, jnp.where(j == W - 1, cur, cur & m) + (prev >> D), j, axis=ax)
-        else:                                         # bottom up: rows i, i + 1 <- (low bits, + the carry)
-            j, fin = W - 1, i == W - 2
-            two = lax.dynamic_slice_in_dim(w, i, 2, axis=ax)
-            t, nxt = two[..., 0], two[..., 1]
-            w = lax.dynamic_update_slice_in_dim(w, jnp.stack([t & m, nxt + (t >> D)], axis=-1), i, axis=ax)
-        top = row(w, j)                               # (read back: no reader of the replaced rows after the update)
-        f = fin & ((top >= lim) | (top <= -lim)) & ~bad
-        return (w, bad | f, ovf + jnp.sum(f.astype(jnp.int32), dtype=jnp.int32), jnp.where(i == 0, fresh(n), n))
-    w, bad, ovf, n = lax.fori_loop(0, jnp.where(big, W if i32 else W - 1, 0), body, (w, bad, ovf, n))
+            return lax.dynamic_update_index_in_dim(w, jnp.where(j == W - 1, cur, cur & m) + (prev >> D), j, axis=ax)
+        two = lax.dynamic_slice_in_dim(w, i, 2, axis=ax)  # bottom up: rows i, i + 1 <- (low bits, + the carry)
+        t, nxt = two[..., 0], two[..., 1]
+        return lax.dynamic_update_slice_in_dim(w, jnp.stack([t & m, nxt + (t >> D)], axis=-1), i, axis=ax)
+    w = lax.fori_loop(0, jnp.where(big, W if i32 else W - 1, 0), body, w)
+    top = row(w, W - 1)                               # (after the loop: no reader of the rows it replaces)
+    f = big & ((top >= lim) | (top <= -lim)) & ~bad
+    bad, ovf = bad | f, ovf + jnp.sum(f.astype(jnp.int32), dtype=jnp.int32)
+    n = jnp.where(big, fresh(n), n)
     return w.reshape(a.shape), bad, ovf, n
 
 
@@ -639,6 +638,9 @@ def _emit(st, t, idx, val):
             live = jnp.broadcast_to(fc < S, ok.shape)
             st.ovf = st.ovf + jnp.sum((~ok & live).astype(jnp.int32), dtype=jnp.int32)
             st.bad[k] = st.bad[k].at[..., fc].max(~ok, mode="drop")
+            # a flagged bin reads NaN whatever its words hold: its emits are dropped, which also orders this scatter
+            # after the carry step's read of the top words (the flag), so XLA updates the words in place
+            ok = ok & ~st.bad[k][..., jnp.clip(fc, 0, S - 1)]
             fK = jnp.concatenate([fc] * K)
             fb = jnp.where(jnp.concatenate([ok] * K, axis=-1) & (fK < S), fK, S)     # (dropped: bin S, out of range)
             # (word, bin) as two indices into the [W, S] (int32 words, word-major) or [S, W] (int64, bin-major) view:
