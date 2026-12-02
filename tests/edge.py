@@ -3442,6 +3442,41 @@ def _(b):
     return "8 items on the workers; one thread granted: the error"
 
 
+@case("docs/api.md: every public name, with its signature", backends=["xla"])
+def _(b):
+    import ast
+    import inspect
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "api.md")) as fh:
+        doc = fh.read()
+    names, bad = set(), []
+    for head in re.findall(r"^### (.*)$", doc, re.M):
+        for sig in re.findall(r"`([^`]+)`", head):
+            name = sig.split("(")[0]
+            names.add(name)
+            if "(" not in sig:
+                continue
+            want = ast.parse(f"def {sig}: pass").body[0].args
+            env = {"float32": jnp.float32}
+            pos = [(a.arg, inspect.Parameter.POSITIONAL_OR_KEYWORD) for a in want.args]
+            pos += [(want.vararg.arg, inspect.Parameter.VAR_POSITIONAL)] if want.vararg else []
+            pos += [(a.arg, inspect.Parameter.KEYWORD_ONLY) for a in want.kwonlyargs]
+            pos += [(want.kwarg.arg, inspect.Parameter.VAR_KEYWORD)] if want.kwarg else []
+            dflt = dict(zip([a.arg for a in want.args][len(want.args) - len(want.defaults):],
+                            [eval(compile(ast.Expression(d), "", "eval"), env) for d in want.defaults]))
+            dflt.update((a.arg, eval(compile(ast.Expression(d), "", "eval"), env))
+                        for a, d in zip(want.kwonlyargs, want.kw_defaults) if d is not None)
+            got = inspect.signature(getattr(tm, name)).parameters
+            if [(n, q.kind) for n, q in got.items()] != pos:
+                bad.append(f"{name}: documented {pos}, is {list(got)}")
+            for n, q in got.items():
+                if (n in dflt) != (q.default is not inspect.Parameter.empty) or (n in dflt and dflt[n] != q.default):
+                    bad.append(f"{name}({n}): documented default {dflt.get(n, '-')!r}, is {q.default!r}")
+    missing, extra = set(tm.__all__) - names, names - set(tm.__all__)
+    if missing or extra or bad:
+        raise Fail(f"undocumented {sorted(missing)}, not public {sorted(extra)}, {bad}")
+    return f"{len(names)} names"
+
+
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",
       jax.devices()[0].device_kind)
 for n, b, m in RES:
