@@ -24,10 +24,12 @@ DERIVATIVES = ("forward", "jvp", "vjp", "grad")
 # fixed point): (extra bytes per cell, readout bytes per cell of a chunk of READ_CHUNK cells, readout bytes per cell
 # of a smaller output, read in one piece).  Measured on tallymap a15bd4b / 5d7ebe8, jax 0.6.2 and 0.12: GPU (RTX 2080
 # Ti) 46124514 and 46130141, CPU (milano) 46124515 and 46130142 (runtime peak; on the GPU also the compiled memory
-# analysis): the slope between 2^22 and 2^24 cells, the values at 2^23 and 2^24, and 2^19 cells.
+# analysis): the slope between 2^22 and 2^24 cells, the values at 2^23 and 2^24, and 2^19 cells.  CPU with x64
+# measured again on tallymap e3185f5 (the carry loop no longer copies the accumulator: 64 extra bytes per cell before),
+# milano 48262804, jax 0.6.2 and 0.12.1 alike: the compiled analysis, forward / jvp / grad / vjp, 2^19 to 2^24 cells.
 _XWORD = {("gpu", False, "exact"): (10, 154, 154), ("gpu", False, "fixed"): (6, 70, 70),
           ("gpu", True, "exact"): (20, 48, 140), ("cpu", False, "exact"): (12, 150, 150),
-          ("cpu", False, "fixed"): (12, 88, 88), ("cpu", True, "exact"): (64, 165, 165)}
+          ("cpu", False, "fixed"): (12, 88, 88), ("cpu", True, "exact"): (9, 108, 185)}
 # a GPU call with an int64-pair accumulator (the kernel backend's fixed point; the xla backend's x64 fixed point) held
 # 16 B per cell more at run time than its compiled analysis, except under jvp (46130141: 34-36 against 20); the xla
 # backend's int32-word fixed point too, under grad (46130818: 64 against 48)
