@@ -3295,6 +3295,40 @@ def _(b):
     return ", ".join(got)
 
 
+@case("[mem] an input table past 2^31 elements is refused at lowering; one of exactly 2^31 reads right", ["auto"])
+def _(b):
+    big, I = 2 ** 31 + 1, jax.ShapeDtypeStruct((4,), jnp.int32)
+    T8 = jax.ShapeDtypeStruct((big,), jnp.int8)
+    rd = lambda t, i, T: t.add("Q", 0, T[i].astype(F))
+    msg = "at most 2^31 elements"            # (its offsets wrapped: zeros on a GPU, a segfault on a CPU, before 0.9.3)
+    raises(tm.UnsupportedError, lambda: jax.jit(V(rd, b, in_axes=(0, None))).lower(I, T8), msg)        # broadcast
+    raises(tm.UnsupportedError, lambda: jax.jit(V(lambda t, T: t.add("Q", 0, T[-1].astype(F)), b)).lower(
+        jax.ShapeDtypeStruct((1, big), jnp.int8)), msg)                                                 # mapped
+    raises(tm.UnsupportedError, lambda: jax.jit(lambda i, T: V(lambda t, i: rd(t, i, T), b)(i).outputs["Q"]).lower(
+        I, T8), msg)                                                              # closed over (a traced constant)
+    T0 = jnp.zeros((2 ** 20 + 1, 2048), jnp.int8)   # (2-D: JAX's own int32 indexing of a 1-D one stops at 2^31)
+    e = raises(tm.UnsupportedError, lambda: V(lambda t, i: t.add("Q", 0, T0[i, 0].astype(F)), b)(
+        jnp.zeros(4, jnp.int32)), msg)                                            # closed over (a concrete array)
+    T0 = None                                # (frees it)
+    if "backend='xla'" not in e:
+        raise Fail(f"the error does not name backend='xla': {e[:200]}")
+    T = np.zeros(2 ** 31, np.int8)           # exactly 2^31: the last offset, 2^31 - 1, fits
+    idx = np.array([0, 2 ** 31 - 1048, 2 ** 31 - 2049, 2 ** 31 - 1], np.int32)
+    T[idx] = [3, 5, 6, 7]
+    Tj = jnp.asarray(T)
+    del T
+    rows = V(lambda t, i, T: t.add("Q", jnp.arange(4) % NB, lax.dynamic_slice(T, (i,), (4,)).astype(F)), b,
+             in_axes=(0, None))
+    got = [np.asarray(V(lambda t, i, T: t.add("Q", 0, T[i].astype(F)), b, in_axes=(0, None))(
+               jnp.asarray(idx[k:k + 1]), Tj).outputs["Q"])[0] for k in range(4)]
+    got.append(np.asarray(V(lambda t, k, T: t.add("Q", 0, T.reshape(2 ** 20, 2048)[k // 2048, k % 2048].astype(F)),
+                            b, in_axes=(0, None))(jnp.asarray(idx[3:]), Tj).outputs["Q"])[0])
+    sl = np.asarray(rows(jnp.asarray([2 ** 31 - 4], jnp.int32), Tj).outputs["Q"])[:4]
+    if got != [3, 5, 6, 7, 7] or list(sl) != [0, 0, 0, 7]:
+        raise Fail(f"2^31-element table: gathers {got} (want [3, 5, 6, 7, 7]), slice {sl} (want [0, 0, 0, 7])")
+    return "refused past 2^31 (broadcast, mapped, two closed-over kinds); 2^31 exactly reads right"
+
+
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",
       jax.devices()[0].device_kind)
 for n, b, m in RES:

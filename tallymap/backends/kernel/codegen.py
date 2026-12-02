@@ -185,6 +185,18 @@ def _size(shape):
     return int(np.prod(shape)) if len(shape) else 1
 
 
+MAX_TABLE = 2 ** 31     # elements of one input table: the generated code computes its element offsets as C ints
+
+
+def input_table(ptr, shape, dtype, what, off=0):
+    """the Table of a kernel input (a mapped or broadcast operand, a closed-over constant); refuses one whose
+    element offsets (0 .. size - 1) do not fit an int."""
+    if _size(shape) > MAX_TABLE:
+        raise CodegenError(f"{what} of shape {tuple(shape)} has {_size(shape)} elements; the kernel backend "
+                           "indexes an input with 32-bit offsets, so at most 2^31 elements")
+    return Table(ptr, shape, dtype, off=off)
+
+
 # ----------------------------------------------------------------------------- values
 class Val:
     shape = ()
@@ -641,7 +653,7 @@ class Emitter:
         j = len(self.consts)
         self.consts.append(("dyn", fn, k, shape, dt))
         cast = "u8" if dt == np.bool_ else ctype(dt)
-        return Table(f"((const {cast}*)SJ_CONST({j}))", shape, dt)
+        return input_table(f"((const {cast}*)SJ_CONST({j}))", shape, dt, "a closed-over array")
 
     def const_val(self, x, aval=None):
         if isinstance(x, jax.core.Tracer):
@@ -668,7 +680,7 @@ class Emitter:
         j = self._const_ids[key]
         ct = ctype(a.dtype)
         cast = "u8" if a.dtype == np.bool_ else ct
-        return Table(f"((const {cast}*)SJ_CONST({j}))", a.shape, a.dtype)
+        return input_table(f"((const {cast}*)SJ_CONST({j}))", a.shape, a.dtype, "a closed-over array")
 
     # ------------------------------------------------------------ jaxpr evaluation
     OWN = "@own"      # storages_read(x, own=dst): x reads dst's storage at the element being written

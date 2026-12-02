@@ -13,7 +13,20 @@ import numpy as np
 
 from ..._api import DENSE_WORDS, STATS
 from . import ranges
-from .codegen import CodegenError, Emitter, Local, Scalar, Table, VTally, _size, ctype, elem, fill_decl, unravel
+from .codegen import (
+    CodegenError,
+    Emitter,
+    Local,
+    Scalar,
+    Table,
+    VTally,
+    _size,
+    ctype,
+    elem,
+    fill_decl,
+    input_table,
+    unravel,
+)
 from .op_table import phys
 
 # Every kernel takes ONE by-value struct of buffer pointers, sized to the program's own buffer count r
@@ -344,7 +357,8 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         base_in.append(VTally(k, tuple(s.lead) + (s.S,), s.dtype))
     for i, (sh, dt, impl) in enumerate(pav):
         if spawn is None:
-            t = Table(tptr(L.i_pi[i], dt), sh, dt, off=f"(item)*{_size(sh)}")
+            t = input_table(tptr(L.i_pi[i], dt), sh, dt, f"mapped argument {i} (one item's part)",
+                            off=f"(item)*{_size(sh)}")
             t.key_impl = impl
         else:
             base_par.append(_decl(f"x{i}", sh, dt))
@@ -352,7 +366,7 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
             t = _val(f"x{i}", sh, dt, impl)
         base_in.append(t)
     for i, (sh, dt, impl) in zip(L.i_bc, bav):
-        t = Table(tptr(i, dt), sh, dt)
+        t = input_table(tptr(i, dt), sh, dt, f"broadcast argument {i - nP}")
         t.key_impl = impl
         base_in.append(t)
     em.hooks["tallymap_emit"] = lambda em_, eqn, ins: _emit_rule(em_, p, ins)
