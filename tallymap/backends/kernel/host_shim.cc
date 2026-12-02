@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -113,6 +114,7 @@ static ffi::Error HostLaunchImpl(ffi::RemainingArgs args, ffi::RemainingRets ret
   void** const pp = p.data();
   const int np = (int)p.size();
   const long long nn = n_items;
+  int granted = 0;
 #pragma omp parallel num_threads(nt + idle)
   {
     // IEEE: libgomp's threads, like XLA:CPU's, may run with subnormals flushed to zero (measured: 1e-45f + 1e-45f
@@ -120,9 +122,11 @@ static ffi::Error HostLaunchImpl(ffi::RemainingArgs args, ffi::RemainingRets ret
     fenv_t saved;
     fegetenv(&saved);
     fesetenv(FE_DFL_ENV);
-    const int off = omp_get_num_threads() > 1 ? idle : 0;   // (the runtime may grant fewer threads than asked)
-    const int me = omp_get_thread_num() - off;
-    const int team = omp_get_num_threads() - off;
+    // the runtime may grant fewer threads than asked: an idle caller with no worker beside it runs nothing (below)
+    const int me = omp_get_thread_num() - idle;
+    const int team = omp_get_num_threads() - idle;
+#pragma omp single
+    granted = omp_get_num_threads();
     if (flags & 1) {
       if (me >= 0) run(0, pp, np, nn, me, team);
 #pragma omp barrier
@@ -134,6 +138,13 @@ static ffi::Error HostLaunchImpl(ffi::RemainingArgs args, ffi::RemainingRets ret
     }
     fesetenv(&saved);
   }
+  if (idle && granted < 2)
+    return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                      "tallymap: the host kernel needs " + std::to_string(stack) + " bytes of stack, more than the "
+                      "calling thread has free, and OpenMP granted no worker thread to run it on (" +
+                      std::to_string(granted) + " thread(s) for " + std::to_string(nt + idle) + " asked: check "
+                      "OMP_THREAD_LIMIT, OMP_NUM_THREADS and nested OpenMP regions); or call from a thread with a "
+                      "larger stack, or use backend='xla'");
   return ffi::Error::Success();
 }
 

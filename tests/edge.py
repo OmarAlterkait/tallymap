@@ -3121,6 +3121,39 @@ def _gc():
     gc.collect()
 
 
+@case("[mem] a closed-over array: kept alive by the program caches until tm.clear_caches(), never by the history")
+def _(b):
+    import gc
+
+    from tallymap import _api, _primitive
+    from tallymap.backends import kernel as CB
+    shape = (1 << 20) + 17                       # (a shape nothing else in this process has)
+    live = lambda: sum(a.shape == (shape,) for a in jax.live_arrays())
+    xs = jnp.arange(8, dtype=jnp.int32)
+
+    def calls():                                 # a new table per call, every user reference dropped
+        for _ in range(3):
+            tab = jnp.full((shape,), 1.5, F)
+            np.asarray(V(lambda t, i, tab=tab: t.add("Q", i % NB, tab[i]), b)(xs).outputs["Q"])
+            del tab
+        gc.collect()
+        return live()
+    kept = calls()
+    tm.clear_caches()
+    gc.collect()
+    after = live()
+    calls()                                      # every cache but the diagnostics history: nothing left to hold them
+    _primitive._EAGER.clear()
+    _api._PROGS.clear()
+    CB._KERNELS.clear()
+    jax.clear_caches()
+    gc.collect()
+    if kept < 1 or after or live():
+        raise Fail(f"{kept} tables alive after the calls (want >= 1: the caches hold the programs), {after} after "
+                   f"tm.clear_caches() (want 0), {live()} held by the diagnostics history (want 0)")
+    return f"{kept} tables kept by the caches, 0 after tm.clear_caches(), none by the history"
+
+
 @case("[mem] canon cache: weak on the jaxpr, bounded across fresh jaxprs, never another object's entry", ["xla"])
 def _(b):
     import weakref
@@ -3272,6 +3305,176 @@ def _(b):
     finally:
         CB.KERNEL_CACHE = saved
     return f"7 programs: {len(CB._KERNELS)} kernels kept (bound 3); the evicted one rebuilt bitwise"
+
+
+@case("a 64-bit output needs x64: without it, a clear error (Sum and Records); with it, the right gradient")
+def _(b):
+    xs = jnp.ones((10,), F)
+    out = {"Sum": {"Q": tm.Sum((4,), jnp.float64)}, "Records": {"r": tm.Records({"v": jnp.float64}, capacity=16)}}
+    item = {"Sum": lambda t, x, th: t.add("Q", 0, x * th),
+            "Records": lambda t, x, th: t.append("r", {"v": x * th})}
+    get = {"Sum": lambda r: r.outputs["Q"].sum(), "Records": lambda r: r.outputs["r"]["v"].sum()}
+    got = []
+    for k in out:
+        f = tm.vmap(item[k], outputs=out[k], in_axes=(0, None), backend=b)
+        g = lambda th: jax.grad(lambda th: get[k](f(xs, th)))(th)
+        if not jax.config.jax_enable_x64:       # (JAX 0.12.1, kernel backend: a silent zero gradient before 0.9.3)
+            raises(TypeError, lambda: f(xs, F(1.0)), contains="jax_enable_x64")
+            raises(TypeError, lambda: g(F(1.0)), contains="jax_enable_x64")
+            got.append(f"{k} raises")
+        else:
+            close(g(F(1.0)), 10.0, what=f"{k} grad")
+            got.append(f"{k} grad 10")
+    return ", ".join(got)
+
+
+@case("[mem] an input table past 2^31 elements is refused at lowering; one of exactly 2^31 reads right", ["auto"])
+def _(b):
+    big, I = 2 ** 31 + 1, jax.ShapeDtypeStruct((4,), jnp.int32)
+    T8 = jax.ShapeDtypeStruct((big,), jnp.int8)
+    rd = lambda t, i, T: t.add("Q", 0, T[i].astype(F))
+    msg = "at most 2^31 elements"            # (its offsets wrapped: zeros on a GPU, a segfault on a CPU, before 0.9.3)
+    raises(tm.UnsupportedError, lambda: jax.jit(V(rd, b, in_axes=(0, None))).lower(I, T8), msg)        # broadcast
+    raises(tm.UnsupportedError, lambda: jax.jit(V(lambda t, T: t.add("Q", 0, T[-1].astype(F)), b)).lower(
+        jax.ShapeDtypeStruct((1, big), jnp.int8)), msg)                                                 # mapped
+    raises(tm.UnsupportedError, lambda: jax.jit(lambda i, T: V(lambda t, i: rd(t, i, T), b)(i).outputs["Q"]).lower(
+        I, T8), msg)                                                              # closed over (a traced constant)
+    T0 = jnp.zeros((2 ** 20 + 1, 2048), jnp.int8)   # (2-D: JAX's own int32 indexing of a 1-D one stops at 2^31)
+    e = raises(tm.UnsupportedError, lambda: V(lambda t, i: t.add("Q", 0, T0[i, 0].astype(F)), b)(
+        jnp.zeros(4, jnp.int32)), msg)                                            # closed over (a concrete array)
+    T0 = None                                # (frees it)
+    if "backend='xla'" not in e:
+        raise Fail(f"the error does not name backend='xla': {e[:200]}")
+    T = np.zeros(2 ** 31, np.int8)           # exactly 2^31: the last offset, 2^31 - 1, fits
+    idx = np.array([0, 2 ** 31 - 1048, 2 ** 31 - 2049, 2 ** 31 - 1], np.int32)
+    T[idx] = [3, 5, 6, 7]
+    Tj = jnp.asarray(T)
+    del T
+    rows = V(lambda t, i, T: t.add("Q", jnp.arange(4) % NB, lax.dynamic_slice(T, (i,), (4,)).astype(F)), b,
+             in_axes=(0, None))
+    got = [np.asarray(V(lambda t, i, T: t.add("Q", 0, T[i].astype(F)), b, in_axes=(0, None))(
+               jnp.asarray(idx[k:k + 1]), Tj).outputs["Q"])[0] for k in range(4)]
+    got.append(np.asarray(V(lambda t, k, T: t.add("Q", 0, T.reshape(2 ** 20, 2048)[k // 2048, k % 2048].astype(F)),
+                            b, in_axes=(0, None))(jnp.asarray(idx[3:]), Tj).outputs["Q"])[0])
+    sl = np.asarray(rows(jnp.asarray([2 ** 31 - 4], jnp.int32), Tj).outputs["Q"])[:4]
+    if got != [3, 5, 6, 7, 7] or list(sl) != [0, 0, 0, 7]:
+        raise Fail(f"2^31-element table: gathers {got} (want [3, 5, 6, 7, 7]), slice {sl} (want [0, 0, 0, 7])")
+    return "refused past 2^31 (broadcast, mapped, two closed-over kinds); 2^31 exactly reads right"
+
+
+@case("fixed-point integer readout past the dtype's range: saturated, the same on both backends", ["auto"])
+def _(b):
+    # (the kernel cast an out-of-range double to the type, undefined in C: int8 300 read 44 on CPU and GPU, xla 127)
+    got = {}
+    for dt, v, n, want in ((jnp.int8, 100, 3, [127, -128]), (jnp.int16, 20000, 2, [32767, -32768]),
+                           (jnp.int32, 1500000000, 2, [2147483647, -2147483648]), (jnp.uint8, 200, 2, [255, 0]),
+                           (jnp.uint16, 40000, 2, [65535, 0])):
+        neg = 0 if np.issubdtype(dt, np.unsignedinteger) else -v
+        xs = jnp.asarray([v] * n + [neg] * n, jnp.int32)
+        item = lambda t, x, i: t.add("Q", i // n, x.astype(dt))
+        ii = jnp.arange(2 * n, dtype=jnp.int32)
+        out = {"Q": tm.Sum((2,), dt, fixed_point=True, scale=1.0)}
+        r = {be: V(item, be, outputs=out)(xs, ii) for be in ("auto", "xla")}
+        q = {be: np.asarray(r[be].outputs["Q"]).tolist() for be in r}
+        ov = {be: int(r[be].stats["fixed_point_overflow"]) for be in r}
+        if q["auto"] != q["xla"] or q["auto"] != want or ov["auto"] != ov["xla"]:
+            raise Fail(f"{np.dtype(dt)}: kernel {q['auto']} (overflow {ov['auto']}), xla {q['xla']} "
+                       f"(overflow {ov['xla']}), want {want}")
+        got[np.dtype(dt).name] = q["auto"]
+    return ", ".join(f"{k} {v}" for k, v in got.items())
+
+
+@case("TALLYMAP_CUDA_CACHE (deprecated, ignored from 0.10): used, and its warning shown by the default filters",
+      ["auto"])
+def _(b):
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if k not in ("TALLYMAP_CACHE", "PYTHONWARNINGS")}
+        env.update(TALLYMAP_CUDA_CACHE=d, JAX_PLATFORMS="cpu")
+        code = ("import jax.numpy as jnp, tallymap as tm\n"
+                "print(tm.vmap(lambda t, x: t.add('Q', 0, x), outputs={'Q': tm.Sum((1,))})(jnp.ones(3)).outputs['Q'])")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600, env=env)
+        used = os.path.isdir(os.path.join(d, "host"))
+    if r.returncode or "[3.]" not in r.stdout or not used or "TALLYMAP_CUDA_CACHE is deprecated" not in r.stderr:
+        raise Fail(f"exit {r.returncode}, out {r.stdout[-80:]!r}, cache used {used}, warning shown "
+                   f"{'TALLYMAP_CUDA_CACHE is deprecated' in r.stderr} (0.9.2: a DeprecationWarning, never shown)")
+    return "the cache directory used; the FutureWarning shown"
+
+
+_T41 = r"""
+import sys, threading
+import jax, jax.numpy as jnp, numpy as np, tallymap as tm
+from jax import lax
+M = 1 << 14                          # 16 local arrays of 64 KB: a frame the 512 KB calling thread cannot hold
+def item(t, x):
+    bufs = lax.fori_loop(0, 8, lambda i, bs: tuple(b.at[(i * 31 + k) % M].add(x) for k, b in enumerate(bs)),
+                         tuple(jnp.zeros((M,), jnp.float32) for _ in range(16)))
+    return t.add("Q", 0, sum(b[k % M] for k, b in enumerate(bufs)) * 0 + 1.0)
+out = {}
+def call():
+    try:
+        out["r"] = "RESULT %s" % np.asarray(tm.vmap(item, outputs={"Q": tm.Sum((1,))})(jnp.ones(8)).outputs["Q"])
+    except Exception as e:
+        out["r"] = "RAISE %s" % str(e).replace("\n", " ")[:600]
+threading.stack_size(1 << 19)
+th = threading.Thread(target=call); th.start(); th.join()
+print(out["r"])
+"""
+
+
+@case("host kernel: a caller whose stack is too small and a one-thread OpenMP team raise (never run on it)", ["auto"])
+def _(b):
+    import subprocess
+    got = {}
+    for lim in (None, "1"):          # (libgomp reads OMP_THREAD_LIMIT and OMP_STACKSIZE when it loads: a new process)
+        env = dict(os.environ, JAX_PLATFORMS="cpu", OMP_STACKSIZE="64M")
+        env.pop("OMP_THREAD_LIMIT", None)
+        if lim:
+            env["OMP_THREAD_LIMIT"] = lim
+        r = subprocess.run([sys.executable, "-c", _T41], capture_output=True, text=True, timeout=600, env=env)
+        got[lim] = next((ln for ln in r.stdout.splitlines() if ln.startswith(("RESULT", "RAISE"))),
+                        f"exit {r.returncode}: {r.stderr[-300:]}")
+    if got[None] != "RESULT [8.]":
+        raise Fail(f"workers granted: {got[None]} (want RESULT [8.])")
+    if not got["1"].startswith("RAISE") or "granted no worker" not in got["1"]:
+        raise Fail(f"OMP_THREAD_LIMIT=1: {got['1'][:300]} (want the error; before 0.9.3 it ran on the caller's stack)")
+    return "8 items on the workers; one thread granted: the error"
+
+
+@case("docs/api.md: every public name, with its signature", backends=["xla"])
+def _(b):
+    import ast
+    import inspect
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "api.md")) as fh:
+        doc = fh.read()
+    names, bad = set(), []
+    for head in re.findall(r"^### (.*)$", doc, re.M):
+        for sig in re.findall(r"`([^`]+)`", head):
+            name = sig.split("(")[0]
+            names.add(name)
+            if "(" not in sig:
+                continue
+            want = ast.parse(f"def {sig}: pass").body[0].args
+            env = {"float32": jnp.float32}
+            pos = [(a.arg, inspect.Parameter.POSITIONAL_OR_KEYWORD) for a in want.args]
+            pos += [(want.vararg.arg, inspect.Parameter.VAR_POSITIONAL)] if want.vararg else []
+            pos += [(a.arg, inspect.Parameter.KEYWORD_ONLY) for a in want.kwonlyargs]
+            pos += [(want.kwarg.arg, inspect.Parameter.VAR_KEYWORD)] if want.kwarg else []
+            dflt = dict(zip([a.arg for a in want.args][len(want.args) - len(want.defaults):],
+                            [eval(compile(ast.Expression(d), "", "eval"), env) for d in want.defaults]))
+            dflt.update((a.arg, eval(compile(ast.Expression(d), "", "eval"), env))
+                        for a, d in zip(want.kwonlyargs, want.kw_defaults) if d is not None)
+            got = inspect.signature(getattr(tm, name)).parameters
+            if [(n, q.kind) for n, q in got.items()] != pos:
+                bad.append(f"{name}: documented {pos}, is {list(got)}")
+            for n, q in got.items():
+                if (n in dflt) != (q.default is not inspect.Parameter.empty) or (n in dflt and dflt[n] != q.default):
+                    bad.append(f"{name}({n}): documented default {dflt.get(n, '-')!r}, is {q.default!r}")
+    missing, extra = set(tm.__all__) - names, names - set(tm.__all__)
+    if missing or extra or bad:
+        raise Fail(f"undocumented {sorted(missing)}, not public {sorted(extra)}, {bad}")
+    return f"{len(names)} names"
 
 
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",

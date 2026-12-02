@@ -39,9 +39,12 @@ MN, MK = 1 << 14, 8                           # the measured toy: items x emits 
 
 def _out(kind, S):
     return {"exact": lambda: tm.Sum((S,), F32, fixed_point=True), "f32": lambda: tm.Sum((S,), F32),
+            "hot": lambda: tm.Sum((S,), F32, fixed_point=True),
             "i32": lambda: tm.Sum((S,), jnp.int32),
             "fxi32": lambda: tm.Sum((S,), jnp.int32, fixed_point=True, scale=2.0 ** 10),
             "fx16": lambda: tm.Sum((S,), jnp.float16, fixed_point=True, scale=2.0 ** 10),
+            "bf16": lambda: tm.Sum((S,), jnp.bfloat16), "f16": lambda: tm.Sum((S,), jnp.float16),
+            "fx64": lambda: tm.Sum((S,), jnp.float64, fixed_point=True, scale=2.0 ** 20),
             "rec": lambda: tm.Records({"s": jnp.int32, "t": F32}, capacity=S)}[kind]()
 
 
@@ -64,6 +67,8 @@ def measure(backend, kind, deriv, S, batch=1):
     def item(t, x, k, th):
         for j in range(MK):
             idx = (k * 7919 + j * 104729) % S
+            if kind == "hot":                 # (4 bins take 2^15 values each: the digit words' carry step runs)
+                idx = idx & 3
             v = x * th + F32(0.37) * j
             t = t.append("Q", {"s": idx, "t": v}) if kind == "rec" else t.add("Q", idx, (idx & 7) if isint else v)
         return t
@@ -89,17 +94,22 @@ def measure(backend, kind, deriv, S, batch=1):
         def f(th, x, k, ct):
             o, b = jax.vjp(lambda th: get(v(x, k, th)), th)
             return o, b(ct)[0]
-        dt = jnp.float16 if kind == "fx16" else F32
+        dt = {"fx16": jnp.float16, "f16": jnp.float16, "bf16": jnp.bfloat16, "fx64": jnp.float64}.get(kind, F32)
         args = (th, xs, ks, jnp.asarray(rng.uniform(0, 1, S).astype(np.float32)).astype(dt))
+    jax.block_until_ready(args)
+    pk = (lambda: jax.devices()[0].memory_stats()["peak_bytes_in_use"]) if GPU else (lambda: 0)
+    pk0 = pk()
     c = jax.jit(f).lower(*args).compile()
     ma = c.memory_analysis()
     res = {"compiled": None if ma is None else ma.temp_size_in_bytes + ma.argument_size_in_bytes
            + ma.output_size_in_bytes - ma.alias_size_in_bytes}
     argb = sum(int(np.prod(np.shape(a))) * np.asarray(a).dtype.itemsize for a in args)
-    jax.block_until_ready(args)
     dev = jax.devices()[0]
     if dev.platform == "gpu":
         m0 = dev.memory_stats()
+        # peak_bytes_in_use is the process's: a compile that raised it (XLA:GPU's autotuner, JAX >= 0.12) hides the
+        # call's own peak.  measured() then runs this again on the cached executable.
+        res["compile_peak"] = m0["peak_bytes_in_use"] > pk0
         jax.block_until_ready(c(*args))
         res["peak"] = dev.memory_stats()["peak_bytes_in_use"] - m0["bytes_in_use"] + argb
     else:
@@ -116,14 +126,25 @@ if len(sys.argv) > 1 and sys.argv[1] == "--measure":
 
 
 def measured(backend, kind, deriv, S, batch=1):
+    """measure() in a fresh process.  The processes share a persistent compilation cache: when compiling raised
+    the device's peak memory above the call's (compile_peak), a second process loads the executable from the cache
+    (no compile, no autotuning) and measures the call alone."""
     import json
-    p = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--measure", backend, kind, deriv, str(S),
-                        str(batch)],
-                       capture_output=True, text=True, timeout=1200, env=dict(os.environ))
-    line = [ln for ln in p.stdout.splitlines() if ln.startswith("MEASURED ")]
-    if not line:
-        raise Fail(f"measurement {backend} {kind} {deriv} {S} crashed: {(p.stdout + p.stderr)[-500:]}")
-    return json.loads(line[0][9:])
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="cellbytes-cache") as cache:
+        env = dict(os.environ, JAX_COMPILATION_CACHE_DIR=cache, JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="0",
+                   JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES="0")
+        for _ in range(2):
+            p = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--measure", backend, kind, deriv,
+                                str(S), str(batch)], capture_output=True, text=True, timeout=1200, env=env)
+            line = [ln for ln in p.stdout.splitlines() if ln.startswith("MEASURED ")]
+            if not line:
+                raise Fail(f"measurement {backend} {kind} {deriv} {S} crashed: {(p.stdout + p.stderr)[-500:]}")
+            m = json.loads(line[0][9:])
+            if not m.get("compile_peak"):
+                return m
+    raise Fail(f"measurement {backend} {kind} {deriv} {S}: the device's peak memory was above the call's before the "
+               "call also with the executable loaded from the compilation cache")
 
 
 class Fail(Exception):
@@ -163,12 +184,15 @@ def bitwise(a, b):
 DER = ("forward", "jvp", "grad", "vjp")
 MCFG = {"auto": [("exact", d) for d in DER] + [("f32", d) for d in DER]
         + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER],
-        "xla": [("exact", d) for d in DER] + [("f32", d) for d in DER] + [("fx16", d) for d in DER]
-        + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER]}
+        "xla": [("exact", d) for d in DER] + [("hot", "forward"), ("hot", "jvp")] + [("f32", d) for d in DER]
+        + [("fx16", d) for d in DER]
+        + [("f16", d) for d in DER]      # (bfloat16: CHANGELOG 0.9.3, Known issues)
+        + [("i32", "forward"), ("fxi32", "forward")] + [("rec", d) for d in DER]
+        + ([("fx64", d) for d in DER] if X64 else [])}
 MARGIN, SLACK = 1.3, 16 << 20      # slope x cells <= MARGIN x measured + SLACK; measured <= total + SLACK
 # (xla plain float sums, Records: partial rows and canonical copies whose holding XLA schedules differently per
 # size, platform and jax version: 2x - 3x)
-LOOSE = {("xla", "f32"): 2.0, ("xla", "rec"): 3.0, ("auto", "rec"): 2.0}
+LOOSE = {("xla", "f32"): 2.0, ("xla", "f16"): 2.0, ("xla", "rec"): 3.0, ("auto", "rec"): 2.0}
 
 
 @case("cell_bytes >= the measured peak memory, within 30% (xla plain sums, Records: 2-3x) + 16 MiB (S = 2^23, 2^19)")
@@ -179,10 +203,9 @@ def _(b):
         m = measured(b, kind, d, S)
         om = tm.output_memory(_out(kind, S), b, None if d == "forward" else d)
         api = om.total(S)
-        got = [m["peak"]] + ([m["compiled"]] if GPU and m["compiled"] is not None else [])
-        if not m["peak"] and m["compiled"] is not None:      # (CPU: the high-water mark did not rise: unmeasured)
-            got = [m["compiled"]]
-        hi = max(got)
+        # (the compiled analysis too on a CPU: it holds the buffers of every branch, also one the toy's data does
+        # not take, such as the digit words' carry step without "hot")
+        hi = max([m["peak"]] + ([m["compiled"]] if m["compiled"] is not None else []))
         # the bound holds (measured <= per_cell S + fixed), and its slope is tight (per_cell S <= MARGIN measured)
         ok = hi <= api + SLACK and om.per_cell * S <= LOOSE.get((b, kind), MARGIN) * hi + SLACK
         rows.append(f"{kind}/{d}/{S}: api {api / S:.1f} meas {hi / S:.1f}")

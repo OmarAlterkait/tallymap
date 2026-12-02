@@ -14,6 +14,7 @@ import math
 from typing import NamedTuple
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 MAX_CELLS = (1 << 31) - 1            # every backend indexes an output's cells with int32 (tally indices, emits)
@@ -23,10 +24,12 @@ DERIVATIVES = ("forward", "jvp", "vjp", "grad")
 # fixed point): (extra bytes per cell, readout bytes per cell of a chunk of READ_CHUNK cells, readout bytes per cell
 # of a smaller output, read in one piece).  Measured on tallymap a15bd4b / 5d7ebe8, jax 0.6.2 and 0.12: GPU (RTX 2080
 # Ti) 46124514 and 46130141, CPU (milano) 46124515 and 46130142 (runtime peak; on the GPU also the compiled memory
-# analysis): the slope between 2^22 and 2^24 cells, the values at 2^23 and 2^24, and 2^19 cells.
+# analysis): the slope between 2^22 and 2^24 cells, the values at 2^23 and 2^24, and 2^19 cells.  CPU with x64
+# measured again on tallymap e3185f5 (the carry loop no longer copies the accumulator: 64 extra bytes per cell before),
+# milano 48262804, jax 0.6.2 and 0.12.1 alike: the compiled analysis, forward / jvp / grad / vjp, 2^19 to 2^24 cells.
 _XWORD = {("gpu", False, "exact"): (10, 154, 154), ("gpu", False, "fixed"): (6, 70, 70),
           ("gpu", True, "exact"): (20, 48, 140), ("cpu", False, "exact"): (12, 150, 150),
-          ("cpu", False, "fixed"): (12, 88, 88), ("cpu", True, "exact"): (64, 165, 165)}
+          ("cpu", False, "fixed"): (12, 88, 88), ("cpu", True, "exact"): (9, 108, 185)}
 # a GPU call with an int64-pair accumulator (the kernel backend's fixed point; the xla backend's x64 fixed point) held
 # 16 B per cell more at run time than its compiled analysis, except under jvp (46130141: 34-36 against 20); the xla
 # backend's int32-word fixed point too, under grad (46130818: 64 against 48)
@@ -67,7 +70,7 @@ def _size(output):
 
 
 def _isfloat(dt):
-    return np.issubdtype(dt, np.inexact)
+    return jnp.issubdtype(dt, jnp.inexact)        # (numpy's issubdtype: False for bfloat16)
 
 
 def _kernel(dt, kind):
@@ -118,11 +121,12 @@ def _model(output, backend, derivative, S, plat, x64):
     """(bytes per cell, readout bytes (one tally at a time), fixed bytes held) of one output with S cells."""
     from ._api import Records
     rec = isinstance(output, Records)
-    per, read, held, outs, cts, words, pair = 0.0, 0, 0, 0, 0, False, False
+    per, read, held, outs, cts, words, pair, both = 0.0, 0, 0, 0, 0, False, False, False
     for dt, kind in _tallies(output):
         if backend == "xla":
             b, r, h, o = _xla(dt, kind, S, plat, x64)
             words = words or r > 0
+            both = both or words or (kind == "fixed" and x64)     # (a jvp: both outputs held at the readouts)
             pair = pair or (kind == "fixed" and (x64 or derivative == "grad"))   # (fixed32: under grad, 46130818)
         else:
             (b, o), r, h = _kernel(dt, kind), 0, 0
@@ -133,8 +137,8 @@ def _model(output, backend, derivative, S, plat, x64):
         held += n * h
         outs += n * o
         cts += o if _isfloat(dt) else 0
-    if derivative == "jvp" and words:
-        per += outs                                           # (xla digit words: both outputs held at the readouts)
+    if derivative == "jvp" and both:
+        per += outs                       # (xla digit words, the x64 int64 pair: both outputs held at the readouts)
     if derivative == "vjp":
         per += cts                                            # (the cotangent, an input, is live during the forward)
     if derivative == "grad" and not rec:                      # the reverse launch holds the output and its cotangent

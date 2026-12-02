@@ -29,8 +29,23 @@ def supported_primitives():
     return f()
 
 
-__version__ = "0.9.2"
+def clear_caches():
+    """Free what tallymap's caches hold: the item programs (tm.vmap's), the compiled eager launches, the kernel
+    backend's loaded kernels, and the diagnostics history; then jax.clear_caches().  A cached program keeps the
+    arrays its item function closed over alive (they are its constants) until it is evicted: up to 64 programs, 64
+    eager launches and 256 kernels.  A loop that closes over a new large array per call can call this to free them.
+    The next call of each function traces and compiles again (kernels from the disk cache)."""
+    from . import _api, _diagnostics
+    from . import _primitive as P
+    from .backends import kernel as K
+    for c in (_api._PROGS, P._EAGER, K._KERNELS, _diagnostics.PROGRAMS):
+        c.clear()
+    import jax
+    jax.clear_caches()
+
+
+__version__ = "0.9.3"
 _check_jax_version()       # one warning at import, only when JAX is newer than the newest tested version
 __all__ = ["vmap", "Sum", "Queue", "Records", "Result", "Tally", "reference", "diagnostics", "history",
            "supported_primitives", "TallyError", "UnsupportedError", "TESTED_JAX", "cell_bytes", "max_cells",
-           "output_memory", "OutputMemory", "call_memory"]
+           "output_memory", "OutputMemory", "call_memory", "clear_caches"]

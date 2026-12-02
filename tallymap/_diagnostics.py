@@ -34,6 +34,7 @@ import hashlib
 import os
 import platform
 import sys
+import weakref
 
 import jax
 import numpy as np
@@ -53,8 +54,10 @@ REVERSE = dict(build={}, single={}, tree=[])
 
 def record_program(prog):
     # the jaxpr OBJECT, printed only when diagnostics() is read: str(jaxpr) at every bind was 102 s of a 260 s fully
-    # cached build on DTRAX (JAX's pretty-printer).  The object is alive anyway, in the program being bound.
-    rec = dict(tag=prog.tag, jaxpr=prog.cj.jaxpr, consts=prog.cj.consts)
+    # cached build on DTRAX (JAX's pretty-printer).  Weakly, and of the constants only their shapes and dtypes: the
+    # history must not keep a program (and the arrays its item closed over: on JAX 0.12 the jaxpr refers to them too)
+    # alive past tallymap's caches.
+    rec = dict(tag=prog.tag, jaxpr=weakref.ref(prog.cj.jaxpr), floats=float_consts(prog.cj.consts))
     PROGRAMS.append(rec)
     for c in _CAPTURE:
         c["programs"].append(rec)
@@ -63,7 +66,9 @@ def record_program(prog):
 def _render(rec):
     """a program record as returned by diagnostics(): the jaxpr as text and the float constants (built now, not at
     bind time)."""
-    return dict(tag=rec["tag"], jaxpr=str(rec["jaxpr"]), closed_over_floats=float_consts(rec["consts"]))
+    j = rec["jaxpr"]()
+    return dict(tag=rec["tag"], jaxpr="(freed with tallymap's caches)" if j is None else str(j),
+                closed_over_floats=rec["floats"])
 
 
 def float_consts(consts):
@@ -113,7 +118,7 @@ def history():
     jaxpr is rendered (JAX's printer: see record_program), no environment, GPU or compiler is probed, and no kernel
     resources are queried.  history()["programs"][-1]["closed_over_floats"] is what the last tm.vmap
     call's item function closed over; history()["kernels"][i]["schedule"] the schedule kernel i ran."""
-    return dict(programs=[dict(tag=r["tag"], closed_over_floats=float_consts(r["consts"])) for r in PROGRAMS],
+    return dict(programs=[dict(tag=r["tag"], closed_over_floats=r["floats"]) for r in PROGRAMS],
                 kernels=[dict(r) for r in KERNELS])
 
 

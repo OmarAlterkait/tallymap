@@ -123,6 +123,38 @@ for name, (fn, allowed) in CASES.items():
     except Exception as e:  # noqa: BLE001
         report(f"{name} (k={k})", False, f"RAISE {type(e).__name__}: {str(e)[:300]}")
 
+# n_active: a count that ends in the middle of a device's items (TM-01: each device applied the global count to its
+# own items), on both backends, forward and grad; the reference is the same count on one device
+NA = 3 * (N // k) + N // (2 * k) + 5
+for be in ("auto", "xla"):
+    fa = tm.vmap(walker, outputs={"hist": tm.Sum((NB,))}, in_axes=(0, 0, None), max_steps=100, backend=be)
+    for name, fn in {
+        "n_active": lambda xs, ks, th: (lambda r: (r.outputs["hist"], r.per_item, r.stats["n_truncated"]))(
+            fa(xs, ks, th, n_active=NA)),
+        "n_active grad": jax.grad(lambda xs, ks, th: fa(xs, ks, th, n_active=NA).outputs["hist"].sum(),
+                                  argnums=(0, 2)),
+    }.items():
+        try:
+            ref = jax.tree_util.tree_leaves(jax.jit(fn)(*one))
+            out = jax.tree_util.tree_leaves(jax.jit(fn)(*args))
+            rel = max(float(np.max(np.abs(np.asarray(a, np.float64) - np.asarray(b, np.float64)))
+                            / (np.max(np.abs(np.asarray(b, np.float64))) + 1e-30)) for a, b in zip(out, ref))
+            report(f"{name} {NA}/{N} {be} (k={k})", rel < 1e-4, f"relerr {rel:.2g}")
+        except Exception as e:  # noqa: BLE001
+            report(f"{name} {NA}/{N} {be} (k={k})", False, f"RAISE {type(e).__name__}: {str(e)[:300]}")
+
+# an item count the devices do not divide (M1: XLA pads the items, and the padding items ran into the sums) must
+# raise, on both backends; jax.device_put refuses such a sharding itself, a sharding constraint inside jit does not
+for be in ("auto", "xla"):
+    fu = tm.vmap(lambda t, x: t.add("hist", 0, x * 0.0 + 1.0), outputs={"hist": tm.Sum((1,))}, backend=be)  # count
+    xu = jnp.arange(1.0, k + 3.0)                   # k + 2 items: no device count >= 3 divides it
+    try:
+        got = jax.jit(lambda x: fu(lax.with_sharding_constraint(x, NamedSharding(mesh, P("d")))).outputs["hist"])(xu)
+        report(f"uneven N={k + 2} {be} (k={k})", False, f"no error: counted {np.asarray(got)} items")
+    except Exception as e:  # noqa: BLE001
+        report(f"uneven N={k + 2} {be} (k={k})", "do not split evenly" in str(e),
+               next((ln.strip() for ln in str(e).splitlines() if "split evenly" in ln), str(e)[:160])[:160])
+
 # negative control: the rule off -> the items are all-gathered again, and the check above must see it
 _md = _primitive._multi_device
 _primitive._multi_device = lambda ctx: False

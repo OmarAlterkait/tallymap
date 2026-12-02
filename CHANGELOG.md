@@ -4,6 +4,96 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## 0.9.3 - 2026-12-02
+
+Tested: the full suite with and without `--x64` on JAX 0.6.2 and 0.12.0.1, on CPU, A100 and H200, and CI's lint
+and quick jobs (Python 3.10 with JAX 0.6.2, Python 3.12 with 0.12.0.1). All pass except `tests/cellbytes.py` with
+`--x64` on a GPU (Known issues, below).
+
+A patch release of fixes. Three silent wrong results now raise instead (a 64-bit output without x64, an uneven
+sharded item split, an input table past 2^31 elements); one function is added, `tm.clear_caches()` (additive:
+nothing existing changes). A program that ran correctly on 0.9.2 gives the same results. The two removals 0.9
+announced for 0.10 (`TALLYMAP_CUDA_CACHE`, `min_blocks_per_sm`) wait for 0.10.
+
+### Fixed
+
+- Sharded `jit` with `n_active`: each device applied the call's `n_active` to its own items, so the sums were
+  wrong unless every device's items were all active. Each device now gets its own count, and `n_active` counts the
+  call's items. An item count the devices do not divide (possible through a sharding constraint inside `jit`) made
+  XLA pad the items into the sums; it now raises, naming the device count (pad the items and pass `n_active`).
+- A float64 or int64 `Sum` or Records field without `jax_enable_x64` gave a zero gradient (kernel backend, JAX
+  0.12) or a lowering crash (xla backend). It raises a `TypeError` naming the output, the field and x64.
+- The kernel backend indexes input tables with 32-bit offsets: an input past 2^31 elements read wrapped offsets
+  (zeros on a GPU, a segfault on a CPU). Mapped and broadcast arguments and closed-over arrays past 2^31 elements
+  raise `UnsupportedError` at lowering, pointing to `backend='xla'`. The generated code is unchanged.
+- The integer readout of a fixed-point bin past its dtype was a plain C cast on the kernel backend (int8 300 read
+  44); it saturates now, as on the xla backend. The overflow count is unchanged.
+- The host (CPU) kernel: when the calling thread's stack could not hold the kernel and OpenMP granted no worker
+  thread (`OMP_THREAD_LIMIT=1`, a nested region), it ran the items on that stack and crashed. It raises an error
+  naming the stack and the thread limits.
+- `rev_checkpoints='auto'` spelled out built a different adjoint from leaving it unset (it skipped the GPU
+  local-memory fit and the second order's buffer size). Both are now the same program.
+- Memory statements (`output_memory`, `cell_bytes`, `call_memory`, `max_cells`):
+  - bfloat16 was sized as a non-float on the xla backend (one row, no tangent, no cotangent). It is a float now,
+    sized as float16 is (see Known issues for the CPU).
+  - The xla backend's x64 fixed-point pair, on the CPU, made XLA copy the accumulator per chunk (the 0.9.1 known
+    issue: a float16 Sum at 2^23 cells held 52 B per cell, stated 22). The chunk's values now go through the
+    wrap guard's result, which orders the scatter after the guard's read: 20.1-20.4 B measured. On a GPU the old
+    form stays (this form was 1.75x slower there on an A100); see Known issues.
+  - The xla backend's carry loop for a large digit-word Sum (exact, or int32-word fixed point) copied the
+    accumulator on every iteration on the CPU: a reader of the rows being replaced (the top word's flag, the carry
+    kept as loop state) was not ordered before the in-place update. On the CPU the flag is now read back from the
+    updated rows; with x64 an iteration writes a word row and the next one's carry together, on every platform (no
+    carry in the loop state). CPU, carry running, B per cell: 178 -> 99 at 2^23-2^24 (stated 104-115), and with x64
+    231 -> 158 at 2^21, on JAX 0.6.2 and 0.12; on an A100 with x64 101-102 -> 93-94 at 2^23. A GPU keeps the int32
+    words' flag as it was (it made no copy there, and the read-back cost it 20 %). The x64 exact Sum's statement on
+    the CPU had included the copy and is measured again: 111.6 B per cell at 2^23 (164.6 before), 98.3 measured.
+  - The jvp of an x64 fixed-point Sum now counts both outputs held at the readout.
+- The diagnostics history kept the arrays an item closed over alive (on JAX 0.12 through the jaxpr object). It now
+  holds their shapes and dtypes and a weak reference to the jaxpr.
+- `TALLYMAP_CUDA_CACHE`'s deprecation warning was a `DeprecationWarning` attributed to tallymap's own frame, which
+  Python's default filters hide. It is a `FutureWarning` now, shown by default. The variable still works; from 0.10
+  it is ignored.
+
+### Speed
+
+xla backend, ms per call, median of 5 interleaved rounds, 2^18 items of 16 emits into 2^22 bins, 0.9.2 -> 0.9.3
+(the two memory fixes above), JAX 0.6.2 / 0.12.0.1. CPU (an exclusive EPYC 7713 node): an exact Sum whose carry
+loop runs, without x64, 21,080 -> 8,399 / 20,582 -> 8,981; a float16 fixed-point Sum with x64 858 -> 643 / 703 ->
+492; a float64 one 793 -> 539 / 603 -> 389; the other Sums within 4 % (an unchanged plain Sum included). A100: the
+same within 1 % without x64; with x64 an exact Sum 3-8 % faster. The kernel backend's generated code is unchanged
+except the integer readout's clamp.
+
+### Added
+
+- `tm.clear_caches()` (additive; nothing else in the API changes): frees tallymap's caches (item programs, eager launches, loaded kernels, the diagnostics
+  history) and calls `jax.clear_caches()`. A cached program keeps the arrays its item closed over alive, up to 64
+  programs, 64 eager launches and 256 kernels.
+- `docs/api.md`: every public name, signature, option and `stats` key; `tests/edge.py` checks it against the
+  package. The README is rewritten (shorter; the stale 0.7.0 install line, the untested-GPU claim and the old
+  performance tables are gone).
+
+### Tests
+
+- `tests/cellbytes.py` measures the call, not the compile: on JAX 0.12 the GPU autotuner's scratch at compile
+  (100-160 MB) was charged to the call. When compiling raised the peak, it measures again in a fresh process that
+  loads the executable from a persistent compilation cache. It also covers float16 plain sums, a Sum
+  whose carry loop runs, x64 float64 fixed point, and compares the CPU's compiled memory analysis too.
+
+### Known issues
+
+- The 0.9.1 known issue (x64 fixed point on the xla backend, CPU) is fixed; the 0.9.2 one (Records fields' partial
+  rows on the xla backend) remains.
+- xla backend on a CPU: a bfloat16 Sum's memory statement depends on whether XLA:CPU upcasts it on that machine.
+  Where it does (measured on an EPYC 7713 with JAX 0.6.2: float32 partial rows and a third float32 copy), it is
+  under-stated: 26-32 B per cell measured at 2^23 cells, 16-18 stated; on other CPUs (GitHub's runner, JAX 0.12) it
+  holds 7-13. To be fixed properly in a later release; `tests/cellbytes.py` does not cover bfloat16 meanwhile.
+- xla backend with `jax_enable_x64`, on a GPU, JAX 0.6.2: the jvp of a fixed-point Sum of a float dtype other than
+  float32 holds two more copies of the int64 pair (a float64 Sum at 2^23 cells: 84 B per cell measured on an A100,
+  70 stated; 60 on JAX 0.12). The CPU's fix (above) removes them but was 1.75x slower on a GPU, so it is not used
+  there. Under grad the same Sum is stated at 52 B per cell and holds 26-32 (an over-statement). `tests/cellbytes.py`
+  with `--x64` on a GPU fails these rows.
+
 ## 0.9.2 - 2026-12-01
 
 Tested: the full suite on JAX 0.6.2 (CPU) and 0.12.0.1 (CPU, Python 3.12, as CI's `full` job), and the records and

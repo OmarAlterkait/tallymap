@@ -9,8 +9,8 @@ and how a release is made.
   `cuda` extra installs the `nvidia-cuda-nvrtc-cu12` wheel; a CUDA toolkit's `libnvrtc` works too), plus a C++17
   compiler once, to build the `jax.ffi` launch shim
   (`backends/kernel/shim.cc`, cached per toolchain and jaxlib version).
-- GPUs tested: compute capability 7.5 (RTX 2080 Ti) and 8.9 (L40S). A100 and H200 are untested. The spawn queue
-  needs compute capability 7.0 or newer, for `__nanosleep`.
+- GPUs tested: compute capability 7.5 (RTX 2080 Ti), 8.0 (A100), 8.9 (L40S) and 9.0 (H200); each release's CHANGELOG
+  entry lists the ones its suite ran on. The spawn queue needs compute capability 7.0 or newer, for `__nanosleep`.
 - Every other platform runs the xla backend: `backend='auto'` warns once. TPU and ROCm are untested. The xla
   backend is the portable interpreter, slow by design, about 100 times slower than the kernel backend.
 
