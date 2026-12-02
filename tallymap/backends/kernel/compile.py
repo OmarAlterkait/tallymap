@@ -36,8 +36,9 @@ def cache_dir():
     if old and not _WARNED:
         _WARNED.append(1)
         import warnings
+        # (a FutureWarning: Python's default filters show it, and no stacklevel reaches user code from a lowering)
         warnings.warn("tallymap: TALLYMAP_CUDA_CACHE is deprecated and is ignored from 0.10; set TALLYMAP_CACHE",
-                      DeprecationWarning, stacklevel=2)
+                      FutureWarning, stacklevel=2)
     d = (os.environ.get("TALLYMAP_CACHE") or old or os.path.join(os.path.expanduser("~"), ".cache", "tallymap"))
     os.makedirs(d, exist_ok=True)
     return d

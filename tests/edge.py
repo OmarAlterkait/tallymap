@@ -3384,6 +3384,24 @@ def _(b):
     return ", ".join(f"{k} {v}" for k, v in got.items())
 
 
+@case("TALLYMAP_CUDA_CACHE (deprecated, ignored from 0.10): used, and its warning shown by the default filters",
+      ["auto"])
+def _(b):
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if k not in ("TALLYMAP_CACHE", "PYTHONWARNINGS")}
+        env.update(TALLYMAP_CUDA_CACHE=d, JAX_PLATFORMS="cpu")
+        code = ("import jax.numpy as jnp, tallymap as tm\n"
+                "print(tm.vmap(lambda t, x: t.add('Q', 0, x), outputs={'Q': tm.Sum((1,))})(jnp.ones(3)).outputs['Q'])")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600, env=env)
+        used = os.path.isdir(os.path.join(d, "host"))
+    if r.returncode or "[3.]" not in r.stdout or not used or "TALLYMAP_CUDA_CACHE is deprecated" not in r.stderr:
+        raise Fail(f"exit {r.returncode}, out {r.stdout[-80:]!r}, cache used {used}, warning shown "
+                   f"{'TALLYMAP_CUDA_CACHE is deprecated' in r.stderr} (0.9.2: a DeprecationWarning, never shown)")
+    return "the cache directory used; the FutureWarning shown"
+
+
 _T41 = r"""
 import sys, threading
 import jax, jax.numpy as jnp, numpy as np, tallymap as tm
