@@ -105,8 +105,13 @@ def _xla(dt, kind, S, plat, x64):
         return out, 0, 0, out
     # the rows and their sum (the output): measured up to twice the rows held (46124514, 46124515, 46130141/2: XLA
     # keeps the partial rows and the summed rows; the GPU also at run time beyond its compiled analysis).  The
-    # partial rows past the first are fewer than ROWS_ELEMS elements: a fixed term (total non-decreasing in S)
-    return 2 * (1 + low) * out + out, 0, 2 * out * max(X.ROWS_ELEMS - S, 0), out     # ((R - 1) S <= ROWS_ELEMS - S)
+    # partial rows past the first, (R - 1) S elements with R = min(ROWS, ROWS_ELEMS // S): at most (ROWS - 1) S and
+    # at most ROWS_ELEMS - S.  The fixed term holds for every count up to S (output_memory), so it is that bound's
+    # largest value at or below S: (ROWS - 1) S up to S = ROWS_ELEMS / ROWS, then ROWS_ELEMS - ROWS_ELEMS / ROWS
+    # (non-decreasing in S).  A small output's rows are small: bounding them by ROWS_ELEMS alone stated 134 MB per
+    # float32 tally at any S, which refused lumen's Records launches on a CI runner with 2 GB free.
+    rows = min((X.ROWS - 1) * S, X.ROWS_ELEMS - X.ROWS_ELEMS // X.ROWS)
+    return 2 * (1 + low) * out + out, 0, 2 * out * rows, out
 
 
 def _model(output, backend, derivative, S, plat, x64):
