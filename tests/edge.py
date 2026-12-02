@@ -3274,6 +3274,27 @@ def _(b):
     return f"7 programs: {len(CB._KERNELS)} kernels kept (bound 3); the evicted one rebuilt bitwise"
 
 
+@case("a 64-bit output needs x64: without it, a clear error (Sum and Records); with it, the right gradient")
+def _(b):
+    xs = jnp.ones((10,), F)
+    out = {"Sum": {"Q": tm.Sum((4,), jnp.float64)}, "Records": {"r": tm.Records({"v": jnp.float64}, capacity=16)}}
+    item = {"Sum": lambda t, x, th: t.add("Q", 0, x * th),
+            "Records": lambda t, x, th: t.append("r", {"v": x * th})}
+    get = {"Sum": lambda r: r.outputs["Q"].sum(), "Records": lambda r: r.outputs["r"]["v"].sum()}
+    got = []
+    for k in out:
+        f = tm.vmap(item[k], outputs=out[k], in_axes=(0, None), backend=b)
+        g = lambda th: jax.grad(lambda th: get[k](f(xs, th)))(th)
+        if not jax.config.jax_enable_x64:       # (JAX 0.12.1, kernel backend: a silent zero gradient before 0.9.3)
+            raises(TypeError, lambda: f(xs, F(1.0)), contains="jax_enable_x64")
+            raises(TypeError, lambda: g(F(1.0)), contains="jax_enable_x64")
+            got.append(f"{k} raises")
+        else:
+            close(g(F(1.0)), 10.0, what=f"{k} grad")
+            got.append(f"{k} grad 10")
+    return ", ".join(got)
+
+
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",
       jax.devices()[0].device_kind)
 for n, b, m in RES:

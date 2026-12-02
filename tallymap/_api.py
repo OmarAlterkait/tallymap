@@ -510,6 +510,12 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
     decl = _call_site()          # where tm.vmap was written: the fallback when the call itself is all JAX frames
 
     def mapped(*args, n_active=None):
+        for k, o in outs_spec.items():         # (read per call: jax_enable_x64 may change between calls)
+            for f, dt in ([(None, o.dtype)] if isinstance(o, Sum) else o.fields):
+                if np.dtype(dt) != jax.dtypes.canonicalize_dtype(dt):
+                    raise TypeError(f"tallymap: output {k!r}{'' if f is None else f' field {f!r}'} has dtype "
+                                    f"{np.dtype(dt)}, which needs jax_enable_x64 (without it JAX computes in "
+                                    f"{jax.dtypes.canonicalize_dtype(dt)}): enable x64 or declare that dtype")
         axes = in_axes if isinstance(in_axes, (tuple, list)) else (in_axes,) * len(args)
         if len(axes) != len(args) or any(a not in (0, None) for a in axes):
             raise ValueError("tallymap: in_axes must be 0/None or a tuple of 0/None per positional argument")
