@@ -491,6 +491,8 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
     if bad:
         raise ValueError(f"tallymap: unknown option(s) {bad}; options are "
                          + ", ".join(_OPTS))
+    if opts.get("rev_checkpoints", 0) in (None, "auto"):    # the default, spelled out: the same program as unset
+        del opts["rev_checkpoints"]
     if opts.get("schedule", "item") not in ("item", "step"):
         raise ValueError(f"tallymap: schedule must be 'item' or 'step', got {opts['schedule']!r}")
     if backend == "cuda":

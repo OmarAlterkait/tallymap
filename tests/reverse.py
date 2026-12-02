@@ -1101,6 +1101,33 @@ def _(b):
     return close(dict(g=g), dict(g=ref), "grad(vmap) vs per-member grad")
 
 
+@case("rev_checkpoints='auto' (explicit) == unset: the same nodes for grad and grad of grad")
+def _(b):
+    """the documented default spelled out must be the default: an explicit 'auto' used to skip the GPU local-memory
+    fit (_primitive._fit) and the second-order LEAN_C (_lean), both keyed on the option being unset."""
+    item, _ = make_walk(16, 40)
+    xs, keys, tab, th, wq = inputs(16, n=256)
+
+    def nodes(**ro):
+        f = tm.vmap(item, outputs={"Q": tm.Sum((16,), F)}, in_axes=(0, 0, None, None), backend=b, **ro)
+        L = lambda th: loss_of(f, wq)(xs, keys, tab, th)
+        out = []
+        for g in (jax.grad(L), jax.grad(lambda th: jnp.sum(jax.grad(L)(th) ** 2))):
+            seen, todo = [], [jax.make_jaxpr(g)(th).jaxpr]
+            while todo:
+                for e in todo.pop().eqns:
+                    if "node" in e.params:
+                        n = e.params["node"]
+                        seen.append((n.kind, n.opts))
+                    todo += [c.jaxpr for c in subjaxprs(e)]
+            out.append(seen)
+        return out
+    unset, auto = nodes(), nodes(rev_checkpoints="auto")
+    if unset != auto:
+        raise Fail(f"unset {unset} != explicit 'auto' {auto}")
+    return f"grad: {len(unset[0])} nodes, grad of grad: {len(unset[1])} nodes, equal"
+
+
 @case("AUTO C: 16 for a small step, 64 for a large one (T3_MIN_EQNS), less when the states exceed 64 KiB; "
       "bitwise == explicit C")
 def _(b):
