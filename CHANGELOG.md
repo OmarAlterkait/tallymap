@@ -4,6 +4,21 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## Unreleased
+
+### Fixed
+
+- `output_memory`, `cell_bytes`, `call_memory` and `max_cells` no longer overstate a small plain float32 Sum's fixed
+  memory on the xla backend, nor a Records output's (whose float fields are such sums). Its partial rows past the
+  first, (R - 1) S elements with R = min(ROWS, ROWS_ELEMS // S), were bounded by ROWS_ELEMS - S alone: about 134 MB
+  per float32 tally at any size. They are now bounded by min((ROWS - 1) S, ROWS_ELEMS - ROWS_ELEMS / ROWS), the
+  largest value at or below S (the fixed term holds for every count up to the given one), unchanged from 2^18 cells
+  up. A 256-slot Records launch of `{int32, float32}` on the CPU: 231.5 MB stated before, 17.0 MB now, 0.9 MB
+  measured; lumen's 6-field record: 876 MB before, 17.6 MB now, which had refused every launch on a CI runner with
+  1.5 GB available. Results are unchanged (the statement only). The stated bound stays at or above the measured peak
+  from 2^8 to 2^23 slots, forward and jvp, on the CPU and an A100; `tests/cellbytes.py` checks small Records
+  capacities on every backend (its own fixed term within 3x the measured + 16 MiB).
+
 ## 0.9.1 - 2026-11-30
 
 Tested: the full suite on JAX 0.6.2, with and without `--x64`, on CPU and on GPU (H200). All pass except

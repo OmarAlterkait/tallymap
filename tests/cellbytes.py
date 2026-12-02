@@ -197,6 +197,31 @@ def _(b):
     return f"{len(cfg)} configurations: " + ", ".join(rows[:4]) + " ..."
 
 
+@case("Records at small capacities (2^8, 2^14): the stated memory bounds the measured; its own fixed term (beside the "
+      "launch's) within 3x it + 16 MiB")
+def _(b):
+    # the output's own fixed term (the partial rows of its float fields, the readout; not the launch's own buffers,
+    # _LAUNCH, a constant per backend and platform) must not exceed what the launch measures: 0.9.1 bounded a float
+    # tally's partial rows by ROWS_ELEMS alone, 134 MB at any capacity (a 256-slot launch of lumen's record stated
+    # 876 MB on the CPU)
+    from tallymap._memory import _LAUNCH
+    launch = _LAUNCH[(b, jax.default_backend() if jax.default_backend() == "cpu" else "gpu")]
+    bad, rows = [], []
+    for S in (1 << 8, 1 << 14):
+        for d in ("forward", "jvp"):
+            m = measured(b, "rec", d, S)
+            om = tm.output_memory(_out("rec", S), b, None if d == "forward" else d)
+            hi = max([m["peak"]] + ([m["compiled"]] if m["compiled"] is not None else []))
+            rows.append(f"{d}/{S}: fixed {om.fixed / 1e6:.1f} MB, total {om.total(S) / 1e6:.1f} MB, "
+                        f"measured {hi / 1e6:.1f} MB")
+            if not (hi <= om.total(S) + SLACK and om.fixed - launch <= LOOSE[(b, "rec")] * hi + SLACK):
+                bad.append(rows[-1])
+    print("   ", "; ".join(rows), flush=True)
+    if bad:
+        raise Fail("; ".join(bad))
+    return "; ".join(rows)
+
+
 @case("output_memory(batch=B) >= the measured peak of a jax.vmap of B calls (lax.map), B = 2, 4; S = 2^22")
 def _(b):
     bad, rows = [], []
