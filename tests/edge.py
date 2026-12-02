@@ -3121,6 +3121,39 @@ def _gc():
     gc.collect()
 
 
+@case("[mem] a closed-over array: kept alive by the program caches until tm.clear_caches(), never by the history")
+def _(b):
+    import gc
+
+    from tallymap import _api, _primitive
+    from tallymap.backends import kernel as CB
+    shape = (1 << 20) + 17                       # (a shape nothing else in this process has)
+    live = lambda: sum(a.shape == (shape,) for a in jax.live_arrays())
+    xs = jnp.arange(8, dtype=jnp.int32)
+
+    def calls():                                 # a new table per call, every user reference dropped
+        for _ in range(3):
+            tab = jnp.full((shape,), 1.5, F)
+            np.asarray(V(lambda t, i, tab=tab: t.add("Q", i % NB, tab[i]), b)(xs).outputs["Q"])
+            del tab
+        gc.collect()
+        return live()
+    kept = calls()
+    tm.clear_caches()
+    gc.collect()
+    after = live()
+    calls()                                      # every cache but the diagnostics history: nothing left to hold them
+    _primitive._EAGER.clear()
+    _api._PROGS.clear()
+    CB._KERNELS.clear()
+    jax.clear_caches()
+    gc.collect()
+    if kept < 1 or after or live():
+        raise Fail(f"{kept} tables alive after the calls (want >= 1: the caches hold the programs), {after} after "
+                   f"tm.clear_caches() (want 0), {live()} held by the diagnostics history (want 0)")
+    return f"{kept} tables kept by the caches, 0 after tm.clear_caches(), none by the history"
+
+
 @case("[mem] canon cache: weak on the jaxpr, bounded across fresh jaxprs, never another object's entry", ["xla"])
 def _(b):
     import weakref
