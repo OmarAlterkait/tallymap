@@ -3329,6 +3329,28 @@ def _(b):
     return "refused past 2^31 (broadcast, mapped, two closed-over kinds); 2^31 exactly reads right"
 
 
+@case("fixed-point integer readout past the dtype's range: saturated, the same on both backends", ["auto"])
+def _(b):
+    # (the kernel cast an out-of-range double to the type, undefined in C: int8 300 read 44 on CPU and GPU, xla 127)
+    got = {}
+    for dt, v, n, want in ((jnp.int8, 100, 3, [127, -128]), (jnp.int16, 20000, 2, [32767, -32768]),
+                           (jnp.int32, 1500000000, 2, [2147483647, -2147483648]), (jnp.uint8, 200, 2, [255, 0]),
+                           (jnp.uint16, 40000, 2, [65535, 0])):
+        neg = 0 if np.issubdtype(dt, np.unsignedinteger) else -v
+        xs = jnp.asarray([v] * n + [neg] * n, jnp.int32)
+        item = lambda t, x, i: t.add("Q", i // n, x.astype(dt))
+        ii = jnp.arange(2 * n, dtype=jnp.int32)
+        out = {"Q": tm.Sum((2,), dt, fixed_point=True, scale=1.0)}
+        r = {be: V(item, be, outputs=out)(xs, ii) for be in ("auto", "xla")}
+        q = {be: np.asarray(r[be].outputs["Q"]).tolist() for be in r}
+        ov = {be: int(r[be].stats["fixed_point_overflow"]) for be in r}
+        if q["auto"] != q["xla"] or q["auto"] != want or ov["auto"] != ov["xla"]:
+            raise Fail(f"{np.dtype(dt)}: kernel {q['auto']} (overflow {ov['auto']}), xla {q['xla']} "
+                       f"(overflow {ov['xla']}), want {want}")
+        got[np.dtype(dt).name] = q["auto"]
+    return ", ".join(f"{k} {v}" for k, v in got.items())
+
+
 _T41 = r"""
 import sys, threading
 import jax, jax.numpy as jnp, numpy as np, tallymap as tm

@@ -77,7 +77,8 @@ class Sum:
     Result.stats['fixed_point_overflow'], and the BIN it was emitted to becomes NaN (every kernel flags its own bins: a
     primal bin by the primal's emits, a jvp / jacfwd tangent bin by that tangent's emits, on every path).  A BIN's sum
     does not wrap: it keeps a signed high word (the net carry out of its int64 word), so its total is exact past
-    2^63 / scale; a total that does not fit `dtype` is counted in 'fixed_point_overflow' too (a float bin is NaN).
+    2^63 / scale; a total that does not fit `dtype` is counted in 'fixed_point_overflow' too (a float bin is NaN,
+    an integer bin is saturated at the dtype's range, on both backends).
     A jvp / vjp tangent tally of this output uses the same scale."""
     shape: Any
     dtype: Any = jnp.float32

@@ -612,8 +612,10 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
                             f"{dst}[i] = ({fl}[i] || big) ? ({ot})__longlong_as_double(0x7ff8000000000000LL) : o; }}")
             elif ot in _IRANGE:
                 lo, hi = _IRANGE[ot]
+                mn, mx = _ILIT[ot]     # (saturated, as the xla backend reads it: the cast itself is undefined there)
                 post.append(f"for (i64 i = g; i < {tot}; i += s) {{ const double v = {val}; "
-                            f"if (!(v >= {lo} && v < {hi})) atomicAdd(&SJ_STATS[3], 1); {dst}[i] = ({ot})(v); }}")
+                            f"if (!(v >= {lo} && v < {hi})) atomicAdd(&SJ_STATS[3], 1); "
+                            f"{dst}[i] = v < {lo} ? ({ot})({mn}) : v >= {hi} ? ({ot})({mx}) : ({ot})(v); }}")
             else:
                 post.append(f"for (i64 i = g; i < {tot}; i += s) {dst}[i] = ({ot})({val});")
             op = lambda a, i, v, cw=cw: f"sj_wadd(&{a}[{i}], {cw} + {i}, (i64){v});"
@@ -923,6 +925,9 @@ __device__ __noinline__ float sj_dread(const u64* a, bool* bad) {
 _IRANGE = {"i8": ("-128.0", "128.0"), "u8": ("0.0", "256.0"), "i16": ("-32768.0", "32768.0"), "u16": ("0.0", "65536.0"),
            "i32": ("-2147483648.0", "2147483648.0"), "u32": ("0.0", "4294967296.0"),
            "i64": ("-9223372036854775808.0", "9223372036854775808.0"), "u64": ("0.0", "18446744073709551616.0")}
+_ILIT = {"i8": ("-128", "127"), "u8": ("0", "255"), "i16": ("-32768", "32767"), "u16": ("0", "65535"),
+         "i32": ("-2147483647 - 1", "2147483647"), "u32": ("0u", "4294967295u"),
+         "i64": ("-9223372036854775807LL - 1", "9223372036854775807LL"), "u64": ("0ull", "18446744073709551615ull")}
 
 
 def _scratch(s):
