@@ -18,7 +18,7 @@ Maps `fn(tally, *args) -> tally | (tally, y)` over the leading axis of the mappe
 | `spawn` | `Queue(capacity)` to allow `t.spawn(child)` |
 | `backend` | `'auto'` (the kernel backend, on the CUDA GPU or CPU JAX places the call on; other platforms run `'xla'` with a warning) \| `'xla'` (plain JAX) |
 
-`opts` (any other name raises):
+`opts` (any other name raises, `min_blocks_per_sm` too since 0.10):
 
 | option | values |
 |---|---|
@@ -27,8 +27,6 @@ Maps `fn(tally, *args) -> tally | (tally, y)` over the leading axis of the mappe
 | `xla_batch_size` | xla backend: items per batch (default 2^18) |
 | `rev_checkpoints` | reverse mode: states per checkpoint buffer; `'auto'` (default; the same as unset) or an int |
 | `rev_stats` | reverse through spawn: report the tree adjoint's stats in `diagnostics()['reverse']` (default off) |
-
-`min_blocks_per_sm` was removed in 0.9: None is accepted, any other value warns and is ignored.
 
 The returned function takes the mapped and broadcast args and optionally `n_active=` (a traced int): only items
 `i < n_active` run, without retracing. Under a sharded `jit` it counts the call's items, not one device's. Not

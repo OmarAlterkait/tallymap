@@ -14,7 +14,6 @@ import collections
 import dataclasses
 import os
 import sys
-import warnings
 from typing import Any, NamedTuple
 
 import jax
@@ -457,9 +456,8 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
                                   (tallymap.diagnostics()['reverse']).  Off by default: a host callback takes jax.jit
                                   off its C++ fast path.  A failed check makes the gradient NaN either way.
                Any other name raises (there are no private options: measurement switches are test-only module
-               constants, e.g. codegen.FILL, _primitive.LANES; negative controls live in the tests).
-               min_blocks_per_sm (removed in 0.9): None is accepted silently; any other value is ignored with a
-               DeprecationWarning (outputs are the default's); it raises from 0.10.
+               constants, e.g. codegen.FILL, _primitive.LANES; negative controls live in the tests), as
+               min_blocks_per_sm does since 0.10.
     The returned function takes the mapped/broadcast args, plus optionally n_active=<traced int>: only items
     i < n_active run (fixed capacity N, varying active count: no retrace / recompile).  n_active is the launch's
     item count, not part of the item program: items i >= n_active do not run, so they emit nothing, never count
@@ -481,17 +479,13 @@ def vmap(fn=None, *, outputs, in_axes=0, max_steps=None, spawn=None, backend="au
     there.  It counts the EMITS the launch executed, so a transformation that emits more than once per index (a
     fused jvp also emits into the tangent tally) counts each of them.
     """
-    if "min_blocks_per_sm" in opts:    # before the decorator form returns, so the warning names the caller's line
-        if opts.pop("min_blocks_per_sm") is not None:
-            warnings.warn("tallymap: min_blocks_per_sm was removed in 0.9 and is ignored (no register cap: outputs "
-                          "are unchanged); it raises from 0.10", DeprecationWarning, stacklevel=2)
-    if fn is None:
-        return lambda f: vmap(f, outputs=outputs, in_axes=in_axes, max_steps=max_steps, spawn=spawn,
-                              backend=backend, **opts)
     bad = sorted(set(opts) - set(_OPTS))
     if bad:
         raise ValueError(f"tallymap: unknown option(s) {bad}; options are "
                          + ", ".join(_OPTS))
+    if fn is None:
+        return lambda f: vmap(f, outputs=outputs, in_axes=in_axes, max_steps=max_steps, spawn=spawn,
+                              backend=backend, **opts)
     if opts.get("rev_checkpoints", 0) in (None, "auto"):    # the default, spelled out: the same program as unset
         del opts["rev_checkpoints"]
     if opts.get("schedule", "item") not in ("item", "step"):

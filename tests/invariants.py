@@ -1421,33 +1421,19 @@ def _(b):
 
 
 # =================================================================================================== [lbounds]
-@case("[lbounds] min_blocks_per_sm (removed in 0.9): a value warns at the caller's line and is ignored; None is silent")
+@case("[lbounds] min_blocks_per_sm (removed in 0.10): raises, any value, call and decorator forms")
 def _(b):
-    args = (XS, KEYS, TAB, th_of(3))
     o = outs1(b)
-    item = mk_walk("E" in o)
-
-    def calls(v):
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            r1 = walk_fn(b, min_blocks_per_sm=v)(*args)
-            r2 = tm.vmap(outputs=o, in_axes=AX1, backend=b, min_blocks_per_sm=v)(item)(*args)
-            line2 = sys._getframe().f_lineno - 1
-        return [r1, r2], [x for x in w if issubclass(x.category, DeprecationWarning)], line2
-
-    _, w0, _ = calls(None)
-    _check(not w0, f"min_blocks_per_sm=None warned: {[str(x.message) for x in w0]}")
-    rs, w8, line2 = calls(8)
-    _check(len(w8) == 2 and all("min_blocks_per_sm" in str(x.message) for x in w8),
-           f"want 2 DeprecationWarnings, got {[str(x.message) for x in w8]}")
-    # call form: the warning names walk_fn's tm.vmap line (the caller); decorator form: the line above
-    _check(os.path.samefile(w8[0].filename, __file__) and w8[0].lineno == walk_fn.__code__.co_firstlineno + 2,
-           f"call form: warning at {w8[0].filename}:{w8[0].lineno}")
-    _check(os.path.samefile(w8[1].filename, __file__) and w8[1].lineno == line2,
-           f"decorator form: warning at {w8[1].filename}:{w8[1].lineno}, want line {line2}")
-    ref = walk_fn(b)(*args)
-    return agree(rs[0], ref, "call form vs default") + "; " + agree(rs[1], ref, "decorator form vs default")
-
+    for v in (None, 8):
+        for call in (lambda: walk_fn(b, min_blocks_per_sm=v),
+                     lambda: tm.vmap(outputs=o, backend=b, min_blocks_per_sm=v)):
+            try:
+                call()
+            except ValueError as e:
+                _check("min_blocks_per_sm" in str(e), f"min_blocks_per_sm={v}: {e}")
+            else:
+                raise Fail(f"min_blocks_per_sm={v} did not raise")
+    return "raises for None and 8, both forms"
 
 print("\n================ SUMMARY", jax.__version__, "x64" if X64 else "", jax.devices()[0].device_kind)
 for n, b, m in RES:
