@@ -286,8 +286,15 @@ def _cp_partition(c, mesh, arg_shapes, result_shape):
     p = node.prog
     nr = 0 if p.rec is None else p.nP
     nsum = len(outs_sh) - p.nY - nr
+    N = int(arg_shapes[nc].shape[0]) if p.nP else 0
+    if N % ndev:                 # (XLA would pad each device's items to N/ndev rounded up, and the padding would run)
+        raise ValueError(f"tallymap: N={N} items do not split evenly over the {ndev} devices of the item axis; pad "
+                         f"the items to a multiple of {ndev} and pass n_active={N}")
 
     def lower(*a):                                   # the call on this device's items
+        if axes and p.nact is not None:              # n_active counts the call's items: -> this device's count
+            a, n, j = list(a), a[nc].shape[0], nc + p.nP + p.nact
+            a[j] = jnp.clip(a[j] - lax.axis_index(axes) * n, 0, n).astype(a[j].dtype)
         outs = _run(node, a[nc:], plat, ndev=ndev, axes=axes)
         if not axes:
             return outs
