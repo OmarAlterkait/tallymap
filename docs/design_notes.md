@@ -785,8 +785,9 @@ commit it came from; the measurements are on that private engine.
   multiplies without the dependency, a chain of 32-bit multiplies or a shift/xor mixer of the same size are free;
   DTRAX's MixMax reseed is a 17-link chain. The emitter gives every value its chain depth (longest path counting one
   per 64-bit multiply; a cond / loop body / call adds its own input-to-output depth after its own cuts) and passes a
-  scalar whose depth would exceed `codegen.MULCHAIN_K = 8` through `sj_brk`, an empty `asm` with the value tied in
-  and out, then restarts its depth. Cut every 1, 4 or 8 links the compile is 0.2 s at depths 16, 24 and 48; every
+  scalar whose depth would exceed `codegen.MULCHAIN_K = 8` through `sj_brk`, an `asm` move, then restarts its depth.
+  (Until 0.9.3 it was an empty `asm` with the value tied in and out, `"+l"`: when the result went straight into an
+  if/else result, the front end wrote the value to one register and read another, and the branch gave garbage.) Cut every 1, 4 or 8 links the compile is 0.2 s at depths 16, 24 and 48; every
   12 it is 2.2 s, every 16 125.6 s. The barrier is zero instructions (identical SASS, 928 == 928) and returns its
   operand, so results are bitwise unchanged; the definitions are emitted only into kernels that use them, so every
   other kernel's source is unchanged. Array-valued chain carriers are not cut (a chain through array slots did not

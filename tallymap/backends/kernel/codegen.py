@@ -327,11 +327,10 @@ def elem(v, idx):
 # multiplies (the 64x64->128 product, spelled natively or in 32-bit limbs) inside one function: on the identical
 # arithmetic 0.7 s at depth 12, 127 s at 16, > 300 s at 20 (DTRAX's MixMax reseed is 17 links).  The same multiplies
 # without the dependency, or a chain of 32-bit multiplies, are free.  So every scalar whose chain depth (the longest
-# path to it counting one per wide multiply) would pass MULCHAIN_K is passed through `sj_brk` (kernel.PRELUDE: an
-# empty asm with the value tied in and out, zero instructions, and the front end cannot see through it) and its
-# depth restarts at 0.  sj_brk(x) == x, so the bits cannot change.  Measured (wavefront-state 41140a0): cut every
-# 1, 4 or 8 links the compile is 0.2 s at depth 16, 24 and 48; every 12 it is 2.2 s; every 16 it is 125.6 s;
-# identical SASS (928 == 928 instructions).
+# path to it counting one per wide multiply) would pass MULCHAIN_K is passed through `sj_brk` (kernel.BRK: an asm
+# move the front end cannot see through and ptxas removes) and its depth restarts at 0.  sj_brk(x) == x, so the bits
+# cannot change.  Measured (wavefront-state 41140a0): cut every 1, 4 or 8 links the compile is 0.2 s at depth 16, 24
+# and 48; every 12 it is 2.2 s; every 16 it is 125.6 s; identical SASS (928 == 928 instructions).
 MULCHAIN_K = 8
 
 def _wide_mul(eqn):
