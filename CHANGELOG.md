@@ -4,6 +4,15 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## Unreleased
+
+### Fixed
+
+- A CUDA kernel could hang: the threads of a warp took their next items together, through a shuffle that waits for
+  every thread that was active a moment before, also one that had left the loop. Each thread now takes its own item.
+  Same results. Kernels compile again. A call of very short and very different items can be slower with the item
+  schedule or with `spawn` (17% at worst in our tests).
+
 ## 0.9.3 - 2026-12-02
 
 Tested: the full suite with and without `--x64` on JAX 0.6.2 and 0.12.0.1, on CPU, A100 and H200, and CI's lint

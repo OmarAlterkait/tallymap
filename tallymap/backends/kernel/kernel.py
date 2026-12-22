@@ -1,5 +1,5 @@
 """CUDA source for one tallymap program: the WHOLE item function is one device function (its loops are C loops),
-run by persistent threads that claim items with warp-aggregated atomics.  Emits are atomics into the output
+run by persistent threads that claim items from an atomic counter.  Emits are atomics into the output
 (small outputs privatised in shared memory); spawned children go through a bounded MPMC ticket queue.
 
 Buffers (one by-value struct of pointers): [per-item inputs] [broadcast inputs] [hoisted constants]
@@ -664,19 +664,14 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         (f"        (({ctype(dt)}*)P.p[{L.r_ys[j]}])[t] = y{j};" if sh == () else
          f"        for (int e = 0; e < {_size(sh)}; ++e) (({ctype(dt)}*)P.p[{L.r_ys[j]}])[t * {_size(sh)} + e] = y{j}[e];")
         for j, (sh, dt, _) in enumerate(yav))
-    # ONE item per claim, warp-aggregated: the needy lanes of a warp take one contiguous run between them, so
-    # the counter sees one atomic per warp instead of one per lane.  Claiming a RUN of items per lane was
-    # measured and removed: it leaves the last claims holding several items each, which is a tail the other
-    # lanes wait for (2080 Ti, all 18 benchmarks/vs_jax cells: one item per claim is 1.46x faster on
+    # ONE item per claim, one atomic per lane, and nothing in it waits for another lane.  One atomic per warp, whose
+    # base went round by __shfl_sync over the mask of __activemask(), can hang: a __sync intrinsic waits for every
+    # lane of its mask, and that mask is a snapshot, not the lanes that will come (CUDA programming guide, "Warp Active
+    # Mask" and "Warp __sync Intrinsic Constraints"); here the lanes leave the loop one at a time.  Claiming a RUN of
+    # items per lane was measured and removed: it leaves the last claims holding several items each, which is a tail
+    # the other lanes wait for (2080 Ti, all 18 benchmarks/vs_jax cells: one item per claim is 1.46x faster on
     # random_walk's forward pass, 1.14-1.18x on transport, uniform and ode, and never slower).
-    claim = """if (my_left == 0) {
-          const unsigned m = __activemask();
-          const int leader = __ffs(m) - 1;
-          const unsigned rank = __popc(m & ((1u << lane) - 1u));
-          u64 base = 0;
-          if (lane == leader) base = atomicAdd((unsigned long long*)sj_ctr, (unsigned long long)__popc(m));
-          my_next = __shfl_sync(m, base, leader) + rank; my_left = 1;
-        }"""
+    claim = "if (my_left == 0) { my_next = atomicAdd((unsigned long long*)sj_ctr, 1ull); my_left = 1; }"
     xdecl = "".join(svar("x", i, spc) for i, spc in enumerate(pav)) if spawn is not None else ""
     nlim = ""
     if spawn is None:
@@ -770,11 +765,11 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         # The step schedule takes a warp's steps together: a lane whose item's loop ended writes it and starts new
         # ones until it has a step to take (ready) or no item is left (out), and the warp waits for that before its
         # step.  A lane that left for a new item on its own split the warp's steps into groups.  sj_warp is every lane of
-        # the warp (nothing has diverged at the kernel's entry) and the lanes leave the loop together, so each
-        # __all_sync is reached by all of them.  The refills are passes of the ONE loop: as a nested loop, an in-place
-        # array carry was far slower (2080 Ti, 32 steps: 64 floats 0.6 -> 8.5 ms, 512 2.5 -> 157).
+        # the warp (a block has 128 threads, so every warp is full, and the compiler sees that in a literal mask) and the
+        # lanes leave the loop together, so each __all_sync is reached by all of them.  The refills are passes of the
+        # ONE loop: as a nested loop, an in-place array carry was far slower (2080 Ti, 32 steps: 64 floats 0.6 -> 8.5 ms, 512 2.5 -> 157).
         c_cond, c_body, c_post = step_calls
-        warp_decl = "  const unsigned sj_warp = __activemask();\n"
+        warp_decl = "  const unsigned sj_warp = 0xffffffffu;\n"
         loop_decl = "  bool ready = false, out = false;\n"
         skip = "" if p.nact is None else f"""else if (t >= (u64)sj_nlim) {{
 {yzero}
