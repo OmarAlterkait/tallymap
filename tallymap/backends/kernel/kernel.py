@@ -197,18 +197,19 @@ __device__ __forceinline__ sj_c128 sj_clog(sj_c128 z) { return sj_mkc128(log(sj_
 # the wide-multiply chain cut (codegen.MULCHAIN_K), emitted only into kernels that use it (so every other kernel's
 # source, and cubin, is unchanged)
 BRK = r"""
-// the wide-multiply chain cut (codegen.MULCHAIN_K): the same value, through an empty asm the front end cannot see
-// through; the register allocator ties output to input, so it is zero instructions
-__device__ __forceinline__ u64 sj_brk(u64 x) { asm("" : "+l"(x)); return x; }
-__device__ __forceinline__ i64 sj_brk(i64 x) { asm("" : "+l"(x)); return x; }
-__device__ __forceinline__ u32 sj_brk(u32 x) { asm("" : "+r"(x)); return x; }
-__device__ __forceinline__ i32 sj_brk(i32 x) { asm("" : "+r"(x)); return x; }
-__device__ __forceinline__ u16 sj_brk(u16 x) { u32 t = x; asm("" : "+r"(t)); return (u16)t; }
-__device__ __forceinline__ i16 sj_brk(i16 x) { u32 t = (u16)x; asm("" : "+r"(t)); return (i16)t; }
-__device__ __forceinline__ u8 sj_brk(u8 x) { u32 t = x; asm("" : "+r"(t)); return (u8)t; }
-__device__ __forceinline__ i8 sj_brk(i8 x) { u32 t = (u8)x; asm("" : "+r"(t)); return (i8)t; }
-__device__ __forceinline__ double sj_brk(double x) { asm("" : "+d"(x)); return x; }
-__device__ __forceinline__ float sj_brk(float x) { asm("" : "+f"(x)); return x; }
+// the wide-multiply chain cut (codegen.MULCHAIN_K): the same value, through a move the front end cannot see through and
+// ptxas removes.  A move, not an empty asm with the value tied in and out ("+l"): where the result went straight into an
+// if/else result, the front end gave the tied output a register of its own and never wrote it, so the value was lost
+__device__ __forceinline__ u64 sj_brk(u64 x) { u64 r; asm("mov.b64 %0, %1;" : "=l"(r) : "l"(x)); return r; }
+__device__ __forceinline__ i64 sj_brk(i64 x) { i64 r; asm("mov.b64 %0, %1;" : "=l"(r) : "l"(x)); return r; }
+__device__ __forceinline__ u32 sj_brk(u32 x) { u32 r; asm("mov.b32 %0, %1;" : "=r"(r) : "r"(x)); return r; }
+__device__ __forceinline__ i32 sj_brk(i32 x) { i32 r; asm("mov.b32 %0, %1;" : "=r"(r) : "r"(x)); return r; }
+__device__ __forceinline__ u16 sj_brk(u16 x) { u32 t = x, r; asm("mov.b32 %0, %1;" : "=r"(r) : "r"(t)); return (u16)r; }
+__device__ __forceinline__ i16 sj_brk(i16 x) { u32 t = (u16)x, r; asm("mov.b32 %0, %1;" : "=r"(r) : "r"(t)); return (i16)r; }
+__device__ __forceinline__ u8 sj_brk(u8 x) { u32 t = x, r; asm("mov.b32 %0, %1;" : "=r"(r) : "r"(t)); return (u8)r; }
+__device__ __forceinline__ i8 sj_brk(i8 x) { u32 t = (u8)x, r; asm("mov.b32 %0, %1;" : "=r"(r) : "r"(t)); return (i8)r; }
+__device__ __forceinline__ double sj_brk(double x) { double r; asm("mov.f64 %0, %1;" : "=d"(r) : "d"(x)); return r; }
+__device__ __forceinline__ float sj_brk(float x) { float r; asm("mov.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
 """
 
 

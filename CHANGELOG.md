@@ -4,6 +4,16 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## Unreleased
+
+### Fixed
+
+- On a GPU, a value more than 8 dependent 64-bit multiplies deep (integer hashing, a 64-bit random generator,
+  table-driven math functions) could be lost when it was, unchanged, the result of a `lax.cond` branch: the item got
+  garbage or zero, silently. Since 0.6.0; the CPU target and `backend='xla'` were right. Every scalar type is
+  affected. Only a kernel whose source in `TALLYMAP_CACHE` contains `= sj_brk(` can be; those compile again, and no
+  other kernel changes.
+
 ## 0.9.3 - 2026-12-02
 
 Tested: the full suite with and without `--x64` on JAX 0.6.2 and 0.12.0.1, on CPU, A100 and H200, and CI's lint
