@@ -102,8 +102,13 @@ photon-transport engine at the same commit it was 0.81x (0.052 against 0.043 s),
 particle-shower engine (the step cut into phases) was 0.50x and 0.77x on a 2080 Ti and hung on one
 configuration. An earlier inner-loop variant was 1.03-1.82x SLOWER on four toys built as its best case.
 
-A thread claims ONE item per claim, warp-aggregated: the needy threads of a warp take one contiguous run of item
-indices between them, so the claim counter sees one atomic per warp rather than one per thread. Claiming a RUN of
+A thread claims ONE item per claim, with an atomic of its own. Up to 0.9.3 the needy threads of a warp took one
+contiguous run between them, one atomic per warp: one thread added for all and passed the base on with `__shfl_sync`
+over `__activemask()`. The shuffle waits for every thread of its mask, and that mask is a snapshot: it does not say
+which threads will come (CUDA programming guide, "Warp Active Mask" and "Warp `__sync` Intrinsic Constraints").
+Threads leave the claim loop one at a time, so a kernel could hang. It costs time where
+items are very short and very different (2^20 items of a 96-way switch, best of 40 launches: the item schedule 17%
+slower on a 2080 Ti, 6% on an A100; the step schedule equal, and both equal with 24 ways). Claiming a RUN of
 up to 16 items per lane (a chunk sized from the item count and the grid) was in the kernel and is removed: it
 leaves the last claims holding several items each, which is a tail every other thread waits for. Measured on a
 2080 Ti over all 18 `benchmarks/vs_jax` forward and gradient cells, one item per claim is 1.46x faster on
