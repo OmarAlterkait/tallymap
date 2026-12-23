@@ -4,19 +4,33 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
-## Unreleased
+## 0.9.4 - 2026-12-22
+
+Tested: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, on CPU, a 2080 Ti and an A100, except
+`tests/reverse.py` on the 2080 Ti with JAX 0.12.0.1 without `--x64` (not run); on CPU also with `--unfused` and
+`--canary`; and CI's CPU jobs on every JAX in `TESTED_JAX`. All pass except: `tests/cellbytes.py` with `--x64` on a
+GPU (known issue of 0.9.3); on the 2080 Ti with JAX 0.12.0.1, the `tests/edge.py` case that reads a table of 2^31
+elements (out of memory); and with `--unfused`, one `tests/records.py` case on both backends. 0.9.3 fails these too.
+
+A patch release of two fixes in the code generated for GPUs. No API change. The known issues listed under 0.9.3
+remain.
 
 ### Fixed
 
 - A CUDA kernel could hang: the threads of a warp took their next items together, through a shuffle that waits for
   every thread that was active a moment before, also one that had left the loop. Each thread now takes its own item.
   Same results. Kernels compile again. A call of very short and very different items can be slower with the item
-  schedule or with `spawn` (17% at worst in our tests).
+  schedule or with `spawn` (18% at worst in our tests).
 - On a GPU, a value more than 8 dependent 64-bit multiplies deep (integer hashing, a 64-bit random generator,
   table-driven math functions) could be lost when it was, unchanged, the result of a `lax.cond` branch: the item got
   garbage or zero, silently. Since 0.6.0; the CPU target and `backend='xla'` were right. Every scalar type is
   affected. Only a kernel whose source in `TALLYMAP_CACHE` contains `= sj_brk(` can be; those compile again, and no
   other kernel changes.
+
+### Known issues
+
+- On JAX 0.6.2, compiled JAX gets some chains of integer conversions wrong (int8 -> uint16 -> uint32 of -88 gives
+  4294967208, not 65448; measured on the CPU). `backend='xla'` inherits this; the kernel backend does not.
 
 ## 0.9.3 - 2026-12-02
 
