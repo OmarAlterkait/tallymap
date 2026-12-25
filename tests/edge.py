@@ -2810,6 +2810,7 @@ def _(b):
                 f.write("k.cc:1:6:void sj_main()\t64\tstatic\n")
         return subprocess.CompletedProcess(cmd, 0, "", "")
     saved = (H.compiler_identity, C.host_cxx, H.stack_limit, H.subprocess.run, os.environ.get("TALLYMAP_CACHE"))
+    H.options()                                                # (asks the real compiler once, before it is replaced)
     try:
         os.environ["TALLYMAP_CACHE"] = tempfile.mkdtemp(prefix="tm_su_", dir=os.environ.get("LSCRATCH") or None)
         H.compiler_identity, C.host_cxx, H.stack_limit = (lambda: "fake"), (lambda: "fake-c++"), (lambda: 1 << 20)
@@ -3475,6 +3476,148 @@ def _(b):
     if missing or extra or bad:
         raise Fail(f"undocumented {sorted(missing)}, not public {sorted(extra)}, {bad}")
     return f"{len(names)} names"
+
+
+@case("host kernel options: GCC 10 and 11 lose no value across a vzeroupper (tests/vzeroupper.cc)", ["auto"])
+def _(b):
+    # built for a fixed CPU type (the last -march wins over -march=native): the verdict does not depend on the machine
+    import platform
+    import subprocess
+    import tempfile
+
+    from tallymap.backends.kernel import compile as C
+    from tallymap.backends.kernel import host as H
+    if platform.machine() not in ("x86_64", "AMD64"):
+        return f"skipped: not an x86-64 machine ({platform.machine()})"
+    if "avx2" not in open("/proc/cpuinfo").read():
+        return "skipped: this CPU has no AVX2"
+    cxx, src = C.host_cxx(), os.path.join(os.path.dirname(os.path.abspath(__file__)), "vzeroupper.cc")
+    opts = [o for o in H.options() if o != "-shared"] + ["-march=haswell", "-mtune=znver2"]
+    if "-mno-vzeroupper" not in opts:
+        raise Fail("the CPU target is built without -mno-vzeroupper")
+
+    def wrong(opts):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "a")
+            r = subprocess.run([cxx, *opts, src, "-o", exe], capture_output=True, text=True)
+            if r.returncode and "znver2" in r.stderr:
+                return None
+            if r.returncode:
+                raise Fail(f"{cxx} does not build it: {r.stderr[-300:]}")
+            r = subprocess.run([exe], capture_output=True, text=True)
+        if r.returncode not in (0, 1) or "right is 2.5" not in r.stdout:
+            raise Fail(f"exit {r.returncode}: {r.stdout!r}")
+        return r.returncode == 1
+    bad = wrong(opts)
+    if bad is None:
+        return f"skipped: {cxx} does not know -mtune=znver2 (GCC before 9, which is not affected)"
+    if bad:
+        raise Fail("wrong value with the options of the CPU target")
+    mac = subprocess.run([cxx, "-dM", "-E", "-x", "c++", "-"], input="", capture_output=True, text=True).stdout
+    v = {k: x for k, x in re.findall(r"#define (__clang__|__GNUC__|__GNUC_MINOR__) (\d+)", mac)}
+    name = "clang" if "__clang__" in v else f"GCC {v.get('__GNUC__')}.{v.get('__GNUC_MINOR__')}"
+    if wrong([o for o in opts if o != "-mno-vzeroupper"]):
+        return f"{name}: right, and wrong without -mno-vzeroupper"
+    if name in ("GCC 10.3", "GCC 11.4", "GCC 11.5"):
+        raise Fail(f"{name} is right without -mno-vzeroupper too: the file no longer shows the fault")
+    return f"right; the other half is skipped: {name} is not affected"
+
+
+@case("host kernel options: GCC 10 and 11 read the right array in a vectorised pick (ifconvert.cc)", ["auto"])
+def _(b):
+    # the file, built for a fixed CPU type as above; then the library's own kernel for a program of that shape
+    import platform
+    import subprocess
+    import tempfile
+
+    from tallymap.backends.kernel import compile as C
+    from tallymap.backends.kernel import host as H
+    c = jnp.asarray(np.random.default_rng(0).integers(0, 2, (64, 33, 2)), jnp.int32)
+    x, y = (jnp.asarray(np.random.default_rng(s).integers(0, 9, (64, 33, 2, 2)), jnp.float32) for s in (1, 2))
+    got = tm.vmap(lambda ts, c, x, y: (ts, jnp.where(c[..., None] == 0, x, y).sum(1)), outputs={}, in_axes=(0, 0, 0),
+                  backend=b)(c, x, y).per_item
+    n = int((np.asarray(got) != np.where(np.asarray(c)[..., None] == 0, x, y).sum(2)).any((1, 2)).sum())
+    if n:
+        raise Fail(f"a sum of picks is wrong in {n} of 64 items")
+    if platform.machine() not in ("x86_64", "AMD64"):
+        return f"the program is right; the file is skipped: not an x86-64 machine ({platform.machine()})"
+    if "avx2" not in open("/proc/cpuinfo").read():
+        return "the program is right; the file is skipped: this CPU has no AVX2"
+    cxx, src = C.host_cxx(), os.path.join(os.path.dirname(os.path.abspath(__file__)), "ifconvert.cc")
+    opt, opts = "-fno-tree-loop-if-convert", [o for o in H.options() if o != "-shared"] + ["-march=haswell"]
+
+    def wrong(opts):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "a")
+            r = subprocess.run([cxx, *opts, src, "-o", exe], capture_output=True, text=True)
+            if r.returncode:
+                raise Fail(f"{cxx} does not build it: {r.stderr[-300:]}")
+            r = subprocess.run([exe], capture_output=True, text=True)
+        if r.returncode not in (0, 1) or "right is 102 104" not in r.stdout:
+            raise Fail(f"exit {r.returncode}: {r.stdout!r}")
+        return r.returncode == 1
+    if wrong(opts):
+        raise Fail("wrong sums with the options of the CPU target")
+    mac = subprocess.run([cxx, "-dM", "-E", "-x", "c++", "-"], input="", capture_output=True, text=True).stdout
+    v = {k: x for k, x in re.findall(r"#define (__clang__|__GNUC__|__GNUC_MINOR__) (\d+)", mac)}
+    name = "clang" if "__clang__" in v else f"GCC {v.get('__GNUC__')}.{v.get('__GNUC_MINOR__')}"
+    if (opt in opts) != (name != "clang"):
+        raise Fail(f"{name} is given {opts}")
+    if name != "clang" and wrong([o for o in opts if o != opt]):
+        return f"{name}: right, and wrong without {opt}"
+    if name in ("GCC 10.3", "GCC 11.4", "GCC 11.5"):
+        raise Fail(f"{name} is right without {opt} too: the file no longer shows the fault")
+    return f"right; the other half is skipped: {name} is not affected"
+
+
+@case("host kernels: a float64 rounded to float32 and back stays rounded (GCC 11.4; tests/roundtrip.cc)", ["auto"])
+def _(b):
+    # the library's own kernels against numpy, then the file with the prelude's own function and with a plain cast
+    import platform
+    import subprocess
+    import tempfile
+
+    from tallymap.backends.kernel import compile as C
+    from tallymap.backends.kernel import host as H
+    r = np.random.default_rng(1)
+    if jax.config.jax_enable_x64:
+        for sh in ((2,), (3,), (4,), (2, 2), (33, 4)):
+            x, q = r.random((2, 64) + sh)
+            got = tm.vmap(lambda ts, x, q: (ts, (q * x.astype(jnp.float32).astype(jnp.float64),
+                                                 x.astype(jnp.float32).astype(jnp.float64))),
+                          outputs={}, in_axes=(0, 0), backend=b)(jnp.asarray(x), jnp.asarray(q)).per_item
+            w = x.astype(np.float32).astype(np.float64)
+            if (np.asarray(got[0]) != q * w).any() or (np.asarray(got[1]) != w).any():
+                raise Fail(f"shape {sh}: the rounding to float32 is lost")
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "roundtrip.cc")
+    with open(H.__file__) as fh:
+        shipped = re.search(r"#if defined\(__x86_64__\)\nstatic inline float __double2float_rn.*?#endif\n",
+                            fh.read(), re.S)[0]
+
+    def wrong(fn):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "roundtrip.h"), "w") as fh:
+                fh.write(fn)
+            exe = os.path.join(d, "a")
+            r = subprocess.run([C.host_cxx(), *[o for o in H.options() if o != "-shared"], "-I", d, src, "-o", exe],
+                               capture_output=True, text=True)
+            if r.returncode:
+                raise Fail(f"{C.host_cxx()} does not build it: {r.stderr[-300:]}")
+            r = subprocess.run([exe], capture_output=True, text=True)
+        if r.returncode not in (0, 1) or "of 6 wrong" not in r.stdout:
+            raise Fail(f"exit {r.returncode}: {r.stdout!r}")
+        return r.returncode == 1
+    if wrong(shipped):
+        raise Fail("the prelude's conversion loses its rounding")
+    mac = subprocess.run([C.host_cxx(), "-dM", "-E", "-x", "c++", "-"], input="", capture_output=True,
+                         text=True).stdout
+    v = {k: x for k, x in re.findall(r"#define (__clang__|__GNUC__|__GNUC_MINOR__) (\d+)", mac)}
+    name = "clang" if "__clang__" in v else f"GCC {v.get('__GNUC__')}.{v.get('__GNUC_MINOR__')}"
+    if wrong("static inline float __double2float_rn(double a) { return (float)a; }\n"):
+        return f"{name}: right, and wrong with a plain cast"
+    if name == "GCC 11.4" and platform.machine() == "x86_64":
+        raise Fail(f"{name} is right with a plain cast too: the file no longer shows the fault")
+    return f"right; the other half is skipped: {name} is not affected"
 
 
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",

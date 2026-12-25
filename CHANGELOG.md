@@ -4,6 +4,75 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## 0.9.5 - 2026-12-24
+
+Tested on CPU: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, all pass (GCC 11.4, AMD Zen 3).
+The C++ file of the first fix also with every other compiler named there. Not repeated on a GPU: the code generated for
+GPUs is unchanged since 0.9.4.
+
+Three fixes for the CPU target: programs could give wrong numbers without an error. No API change. The known issues
+listed under 0.9.3 and 0.9.4 remain. Three more were found; the first two are in every release since 0.6.0:
+
+- An emit index of a 64-bit type (x64) is cut to 32 bits, as `x.at[i]` does in JAX, on every backend: an index beyond
+  that range can land in a valid cell instead of being dropped and counted (2^32 + 3 is added to cell 3). Drop such
+  indices yourself: `jnp.where((i >= 0) & (i < size), i, size)`.
+- NaN and numbers out of range, converted to an integer type, can give a wrong integer in the kernel backend; JAX and
+  `backend='xla'` give 0 for NaN and the nearest limit for the rest. On every target this happens to a constant that
+  the item computes from constants (`lax.neg(np.float32(-1e30))` to int8 gives 0, not 127): write the integer itself.
+  On a GPU with x64 it also happens to data, for NaN only, from float64 or to a 64-bit integer (the smallest integer,
+  or 2^31 or 2^63 if unsigned, not 0): use `jnp.where(jnp.isnan(x), 0, x)` first.
+- On a GPU, NVRTC 12.1 at its normal optimisation can merge small local arrays that a kernel carries out of nested
+  branches, and drop the writes into them. A function that is called with such an array's address then reads memory that
+  nobody wrote, and the results are wrong with no error or warning. Seen in one very large generated kernel; the same
+  source is right with NVRTC 12.9. The versions between were not tested, and which programs are affected is not known.
+  JAX's CUDA plugin accepts either: look at `pip show nvidia-cuda-nvrtc-cu12`, and install 12.9 if it is older. To check
+  a program, run it on the CPU too and compare integer sums, `fixed_point=True` sums and per-item integers: those agree
+  bit for bit if the program uses no function whose last bits differ between the two (`exp`, `sin`, `log`, float32
+  division, ...). Compare the rest within rounding.
+
+### Fixed
+
+- **Wrong numbers on the CPU, with no error or warning.**
+  - Who is affected: programs run on an x86-64 CPU with AVX2 whose kernels were built by GCC 10 or 11, in every release
+    since 0.7.0. Look at `g++ --version`, or `$CXX --version` if you set `CXX`. Results from a GPU are not touched (its
+    kernels are compiled by NVIDIA's NVRTC, not by GCC), nor are those of `backend='xla'`.
+  - What to do: upgrade, and repeat what you computed that way. A wrong result cannot be recognised by looking at it;
+    `backend='xla'` gives the right one to compare with.
+  - If you must stay on an older release: make an executable file with these two lines, and set `CXX` to its path.
+
+        #!/bin/sh
+        exec g++ "$@" -fno-tree-loop-if-convert -mno-vzeroupper
+
+    The kernels are then built again. If you change the file later, give it a new name: the cache looks at its path, not
+    at its content.
+  - Which programs: those where each lane or element picks one of several arrays by a flag, with `jnp.where` or
+    `lax.switch`, inside a loop with a short inner length. For example `jnp.where(c[..., None] == 0, a, b).sum(1)` with
+    `a` and `b` of shape (33, 2, 2) in `float32` is wrong in 0.7.0, 0.8.2, 0.9.0 and 0.9.4. Of 3,000 random programs of
+    this kind, 134 were wrong.
+  - The cause: at `-O3` these compilers turn the picks into masked loads and then read the wrong array for some
+    elements. Seen with GCC 10.3, 11.4 and 11.5, on AMD Zen 2 and Zen 3 and on Intel with AVX-512; GCC 7.5, 9.3 and 9.4
+    are right on the same code; nothing newer than 11.5 was tested.
+  - The fix: the CPU target builds with `-fno-tree-loop-if-convert` on every GCC. With it none of those programs is
+    wrong. It can cost time: `benchmarks/perf.py` shows no difference beyond its noise (about 2 %), but two large programs
+    with many branches were about 2 to 6 % slower, and programs made of simple loops over arrays were not timed. Clang,
+    which does not list the option, is not given it. Kernels compile again on first use.
+- With x64 enabled, float64 numbers rounded to float32 inside float64 arithmetic could stay unrounded on the CPU, with no
+  error or warning: `x.astype(jnp.float32).astype(jnp.float64)` gave `x`, a relative error of up to 6e-8. Only kernels
+  built by GCC 11.4 are concerned; 7.5, 9.3, 9.4, 10.3 and 11.5 are right, others were not tested. It needs the
+  conversion written out for two or four neighbouring elements, as for arrays of shape (2,), (3,), (4,), (2, 2) or
+  (33, 4): 31 of 79 small programs were wrong in 0.7.0 and in 0.9.4, the two releases run; those between have the same
+  line of code. The two options in the script above do not cure it; add `-fno-tree-slp-vectorize` to its second line if
+  you use GCC 11.4 with x64. The CPU target now keeps the rounded value by an empty asm statement. Results
+  from a GPU and of `backend='xla'` are not touched.
+- On an x86-64 CPU, a kernel built by GCC 10 or 11 could give a silent wrong value: at `-O3` these compilers can
+  delete the instruction that sets a value which is read after a `vzeroupper`, and the program then uses whatever the
+  register held. Seen with GCC 10.3, 11.4 and 11.5 when they tune for AMD Zen 2 or 3 or Intel Skylake (which
+  `-march=native` does there); GCC 7.5, 9.3 and 9.4 are right on the same file, and GCC 12 describes the instruction
+  in another way (not run). It is rare: one large program was wrong, and the option changed no result in 1,000 random
+  programs and 510 functions. The CPU target now builds with `-mno-vzeroupper`; its kernels compile again. Every
+  release since 0.7.0 builds with these options, 0.9.3 and 0.9.4 too; the GPU target and `backend='xla'` are not
+  concerned. Clang needs version 10 or later for the option.
+
 ## 0.9.4 - 2026-12-22
 
 Tested: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, on CPU, a 2080 Ti and an A100, except

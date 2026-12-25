@@ -33,6 +33,11 @@ TARGET = "tallymap_host_launch"
 # -O3 -march=native: the kernel is built on and for this machine (the CPU identity is in the cache key).
 # -ffp-contract=off: no FMA contraction, as on the cuda target (-fmad=false); -fno-math-errno changes no value.
 OPTS = ["-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-std=c++17", "-shared", "-fPIC", "-w"]
+if platform.machine() in ("x86_64", "AMD64"):
+    # GCC 10 and 11 (seen with 10.3, 11.4 and 11.5) at -O3 can reuse a register across the vzeroupper they insert, then
+    # treat it as destroyed there and delete the instruction that set it: a silent wrong value (tests/vzeroupper.cc).
+    # Clang knows the option since version 10
+    OPTS.append("-mno-vzeroupper")
 # the worker threads' stack when OMP_STACKSIZE is not set (32 x CUDA's 512 KiB per-thread local-memory limit); a kernel
 # whose -fstack-usage bound is over half the effective size is refused before it runs, as a cuda kernel over CUDA's
 # local-memory limit is (compile.check_frame)
@@ -95,7 +100,13 @@ static inline double __dsub_rn(double a, double b) { return a - b; }
 static inline double __dmul_rn(double a, double b) { return a * b; }
 static inline double __ddiv_rn(double a, double b) { return a / b; }
 static inline double __dsqrt_rn(double a) { return sqrt(a); }
-static inline float __double2float_rn(double a) { return (float)a; }
+// GCC 11.4 at -O3 loses the rounding of (double)(float)x written out for two or four elements (its straight-line
+// vectoriser); the empty asm keeps the value (tests/roundtrip.cc)
+#if defined(__x86_64__)
+static inline float __double2float_rn(double a) { float r = (float)a; __asm__("" : "+x"(r)); return r; }
+#else
+static inline float __double2float_rn(double a) { float r = (float)a; __asm__("" : "+m"(r)); return r; }
+#endif
 static inline long long __double2ll_rn(double a) { return llrint(a); }
 // glibc >= 2.41 declares C23's rsqrt in math.h, so ours has its own name (the kernel calls rsqrt, as CUDA's)
 static inline double sj_rsqrt(double x) { return 1.0 / sqrt(x); }
@@ -200,6 +211,24 @@ def source(src, L):
 
 
 _IDENT = []
+_MACROS = []
+
+
+def _macros():
+    """the macros the host compiler predefines for this machine (-march=native)"""
+    if not _MACROS:
+        r = subprocess.run([C.host_cxx(), "-march=native", "-dM", "-E", "-x", "c++", "-"], input="",
+                           capture_output=True, text=True, errors="replace")
+        _MACROS.append(r.stdout)
+    return _MACROS[0]
+
+
+def options():
+    """the options a host kernel is built with"""
+    # GCC 10 and 11 (seen with 10.3, 11.4 and 11.5) at -O3 for a CPU with AVX2 can vectorise a loop that picks its
+    # source array by a flag into one that reads the wrong array for some elements: silent wrong values
+    # (tests/ifconvert.cc).  Newer versions could not be tested, so every GCC gets the option; clang does not list it
+    return OPTS + ([] if "#define __clang__ " in _macros() else ["-fno-tree-loop-if-convert"])
 
 
 def compiler_identity():
@@ -208,9 +237,7 @@ def compiler_identity():
     if not _IDENT:
         cxx = C.host_cxx()
         ver = (C._cmd([cxx, "--version"]).splitlines() or [""])[0]
-        r = subprocess.run([cxx, "-march=native", "-dM", "-E", "-x", "c++", "-"], input="", capture_output=True,
-                           text=True, errors="replace")
-        tgt = hashlib.sha256(r.stdout.encode()).hexdigest()[:16]
+        tgt = hashlib.sha256(_macros().encode()).hexdigest()[:16]
         _IDENT.append(f"{os.path.realpath(cxx)}|{ver}|march-native:{tgt}|{platform.machine()}")
     return _IDENT[0]
 
@@ -232,7 +259,7 @@ def _stack_bytes(su):
 
 def compile_so(src, where="", note=""):
     """-> (path of the kernel's shared object, info).  Disk-cached under <cache>/host."""
-    h = hashlib.sha256(f"{compiler_identity()}|{OPTS}|{C._versions()}\n{src}".encode()).hexdigest()[:24]
+    h = hashlib.sha256(f"{compiler_identity()}|{options()}|{C._versions()}\n{src}".encode()).hexdigest()[:24]
     d = os.path.join(C.cache_dir(), "host")
     os.makedirs(d, exist_ok=True)
     so, su = os.path.join(d, f"k_{h}.so"), os.path.join(d, f"k_{h}.su")
@@ -247,7 +274,7 @@ def compile_so(src, where="", note=""):
         tmp = C.tmp_dir(so)
         try:
             out = os.path.join(tmp, f"k_{h}.so")
-            cmd = [C.host_cxx(), *OPTS, "-fstack-usage", cc, "-o", out]
+            cmd = [C.host_cxx(), *options(), "-fstack-usage", cc, "-o", out]
             r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", cwd=tmp)
             if r.returncode:
                 raise RuntimeError(f"tallymap: compiling the host kernel failed (internal error; backend='xla' runs "
