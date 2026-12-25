@@ -95,6 +95,23 @@ template <class T> __device__ __forceinline__ T sj_fmin(T a, T b) {
 // 46777096, bitwise 46777094)
 template <> __device__ __forceinline__ float sj_fmax<float>(float a, float b) { return (a != a || b != b) ? __int_as_float(0x7fc00000) : fmaxf(a, b); }
 template <> __device__ __forceinline__ float sj_fmin<float>(float a, float b) { return (a != a || b != b) ? __int_as_float(0x7fc00000) : fminf(a, b); }
+// float to integer: NaN gives 0, as in XLA.  The card's own cvt does so only from f32 to 32 bits: from f64, or to 64 bits,
+// it gives the smallest integer (2080 Ti, A100; the PTX ISA says 0).  The CPU target's conversions (host.py) give 0.
+__device__ __forceinline__ long long sj_f2ll(float x) { return x == x ? __float2ll_rz(x) : 0ll; }
+__device__ __forceinline__ unsigned long long sj_f2ull(float x) { return x == x ? __float2ull_rz(x) : 0ull; }
+// (a float64 NaN by its bits: a float64 comparison is slow on a gaming card)
+__device__ __forceinline__ bool sj_nan_d(double x) {
+  return (((u32)__double2hiint(x) << 1) | (u32)(__double2loint(x) != 0)) > 0xffe00000u; }
+__device__ __forceinline__ int sj_d2i(double x) { return sj_nan_d(x) ? 0 : __double2int_rz(x); }
+__device__ __forceinline__ unsigned sj_d2ui(double x) { return sj_nan_d(x) ? 0u : __double2uint_rz(x); }
+__device__ __forceinline__ long long sj_d2ll(double x) { return sj_nan_d(x) ? 0ll : __double2ll_rz(x); }
+__device__ __forceinline__ unsigned long long sj_d2ull(double x) { return sj_nan_d(x) ? 0ull : __double2ull_rz(x); }
+#define __float2ll_rz(x) sj_f2ll(x)
+#define __float2ull_rz(x) sj_f2ull(x)
+#define __double2int_rz(x) sj_d2i(x)
+#define __double2uint_rz(x) sj_d2ui(x)
+#define __double2ll_rz(x) sj_d2ll(x)
+#define __double2ull_rz(x) sj_d2ull(x)
 #endif
 template <class T> __device__ __forceinline__ T sj_imax(T a, T b) { return a > b ? a : b; }
 template <class T> __device__ __forceinline__ T sj_imin(T a, T b) { return a < b ? a : b; }

@@ -3620,6 +3620,63 @@ def _(b):
     return f"right; the other half is skipped: {name} is not affected"
 
 
+@case("float to integer: NaN, infinities and numbers out of range, as data and as folded constants; ties of zeros")
+def _(b):
+    # lax's rule: NaN gives 0, the rest is cut off towards 0 and clamped.  The constants stand behind a neg: JAX's
+    # tracer folds the conversion of a bare one itself
+    def run(f, x):
+        return tm.vmap(lambda ts, x: (ts, f(x)), outputs={}, in_axes=(0,), backend=b)(x).per_item
+    x64, bad = jax.config.jax_enable_x64, []
+    v0 = [x for a in (np.nan, np.inf, 1e30, 0.0, 0.5, 1.5, 127.9, 128.0, 255.5, 256.0, 4e4, 7e4, 2.0**31, 2.0**32,
+                      2.0**63, 2.0**64) for x in (a, -a)]
+    for f in ("float32", "float64")[:1 + x64]:
+        v, out = np.array(v0, f), {}
+        ty = ("int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64")[:6 + 2 * x64]
+        out["data"] = run(lambda x: tuple(lax.convert_element_type(x, t) for t in ty), jnp.asarray(v))
+        out["constant"] = [np.array([a[0] for a in r]) for r in run(
+            lambda _: tuple(tuple(lax.convert_element_type(lax.neg(-x), t) for x in v) for t in ty), jnp.arange(2))]
+        for k, t in enumerate(ty):
+            i = np.iinfo(t)
+            w = np.array([0 if x != x else i.max if x >= i.max else i.min if x <= i.min else int(x)
+                          for x in v.tolist()], t)
+            bad += [f"{who} {f} to {t}: {v[g[k] != w][:3]} gave {g[k][g[k] != w][:3]}"
+                    for who, g in out.items() if (np.asarray(g[k]) != w).any()]
+    for op, neg in ((lax.max, False), (lax.min, True)):
+        z = run(lambda _: tuple(op(lax.neg(np.float32(-p)), lax.neg(np.float32(-q)))
+                                for p, q in ((0., -0.), (-0., 0.))), jnp.arange(2))
+        bad += [f"{op.__name__} of two constant zeros"] * any(np.signbit(a[0]) != neg for a in z)
+    if bad:
+        raise Fail("; ".join(bad))
+    return f"{len(v0)} numbers"
+
+
+@case("an NVRTC older than 12.9 warns, once per process, naming the cure; 12.9 and newer do not", ["auto"])
+def _(b):
+    from tallymap.backends.kernel import compile as C
+
+    class Lib:
+        def __init__(self, v):
+            self.v = v
+
+        def nvrtcVersion(self, a, b):
+            a._obj.value, b._obj.value = self.v
+    saved = [list(x) for x in (C._NVRTC, C._IDENT, C._OLD)]
+    try:
+        for v, want in (((12, 1), 1), ((12, 8), 1), ((12, 9), 0), ((13, 0), 0)):
+            C._NVRTC[:], C._OLD[:] = [(Lib(v), "libnvrtc.so")], []
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                for _k in range(2):                  # (the identity is asked again: still one warning)
+                    C._IDENT[:] = []
+                    if f"nvrtc|{v[0]}.{v[1]}|" not in C.compiler_identity():
+                        raise Fail(f"instrument: {C.compiler_identity()}")
+            m = [str(x.message) for x in w]
+            if len(m) != want or not all(f"{v[0]}.{v[1]}" in s and "nvidia-cuda-nvrtc-cu12>=12.9" in s for s in m):
+                raise Fail(f"NVRTC {v}: {len(m)} warnings, not {want}: {m}")
+    finally:
+        C._NVRTC[:], C._IDENT[:], C._OLD[:] = saved
+
+
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",
       jax.devices()[0].device_kind)
 for n, b, m in RES:

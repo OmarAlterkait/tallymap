@@ -4,6 +4,36 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## 0.9.6 - 2026-12-24
+
+Tested: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, on CPU (GCC 11.4), a 2080 Ti and an A100
+(NVRTC 12.9). All pass except: `tests/cellbytes.py` with `--x64` on a GPU (known issue of 0.9.3); and on the 2080 Ti with
+JAX 0.12.0.1, the `tests/edge.py` case that reads a table of 2^31 elements (out of memory). 0.9.4 fails these too.
+
+Conversions to integers are fixed, and an old NVRTC is reported. No API change. The first and third of the known issues
+listed under 0.9.5 remain (64-bit emit indices; NVRTC 12.1), as do those of 0.9.3 and 0.9.4. Kernels compile again on
+first use.
+
+### Fixed
+
+- NaN and numbers out of range, converted to an integer type, gave a wrong integer in the kernel backend, with no error
+  or warning, in every release since 0.6.0. Now NaN gives 0 and the rest is cut off towards 0 and clamped to the type's
+  limits, as in JAX and `backend='xla'`. Two faults:
+  - On every target, with and without x64: a constant that the item computes from constants.
+    `lax.neg(np.float32(-1e30))` to int8 gave 0, not 127; NaN to int32 gave -2147483648, not 0.
+  - On a GPU, with x64: NaN in data, from float64 to 32 or 64 bits or from float32 to 64 bits, gave the smallest integer
+    (2^31 or 2^63 if unsigned). The cost of the new check is below the noise on a 2080 Ti. On an A100 a program that
+    does nothing but such conversions takes about a quarter longer; one that bins a float64 at every step does not.
+- `lax.max` and `lax.min` of two constant zeros of different sign could give the wrong one of them in the kernel
+  backend. Now +0 for max and -0 for min, as in JAX.
+
+### Changed
+
+- On a GPU, a warning, once per process, when the NVRTC in use is older than 12.9: NVRTC 12.1 was seen to compile one
+  very large kernel wrongly (known issues of 0.9.5). It names the cure:
+  `pip install -U 'nvidia-cuda-nvrtc-cu12>=12.9,<13'`. Nothing is refused. A comparison of what 12.1 and 12.9 write
+  for 2,420 kernels of tallymap's own tests and examples finds no such case.
+
 ## 0.9.5 - 2026-12-24
 
 Tested on CPU: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, all pass (GCC 11.4, AMD Zen 3).
