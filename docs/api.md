@@ -62,7 +62,7 @@ pytree of `[N, ...]` per-item results, or None. `truncated`: `bool[N]`, the item
 | key | present | meaning |
 |---|---|---|
 | `n_truncated` | always | items that hit `max_steps` |
-| `dropped_emits` | always | out-of-range emit indices (dropped, as JAX's scatter drops them) |
+| `dropped_emits` | always | out-of-range emit indices (dropped, as JAX's scatter drops them; a 64-bit index is first cut to 32 bits, so 2^32 + 3 lands in cell 3) |
 | `fixed_point_overflow` | always | fixed-point emits that could not be represented |
 | `spawned` | with `spawn` | children spawned |
 | `children_dropped` | with `spawn` | children that did not fit the Queue |

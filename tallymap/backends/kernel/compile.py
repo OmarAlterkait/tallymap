@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _LOCK = threading.Lock()
@@ -122,10 +123,12 @@ def host_cxx():
 
 
 _IDENT = []
+_OLD = []
 
 
 def compiler_identity():
-    """the NVRTC build: version, realpath, size and mtime (part of every cubin cache key)."""
+    """the NVRTC build: version, realpath, size and mtime (part of every cubin cache key).  Warns once per process
+    when it is older than 12.9 (CHANGELOG 0.9.6)."""
     if not _IDENT:
         lib, path = nvrtc()
         a, b = ctypes.c_int(), ctypes.c_int()
@@ -133,6 +136,13 @@ def compiler_identity():
         rp = os.path.realpath(path) if path and os.path.exists(path) else str(path)
         st = os.stat(rp) if os.path.exists(rp) else None
         stamp = f"{st.st_size}:{int(st.st_mtime)}" if st else "?:?"
+        if (a.value, b.value) < (12, 9) and not _OLD:
+            _OLD.append(1)
+            warnings.warn(f"tallymap: this NVRTC is {a.value}.{b.value} ({path}).  NVRTC 12.1 was seen to compile a "
+                          "large kernel wrongly: it can lose writes into small local arrays, and the results are "
+                          "then wrong with no error.  12.9 compiles the same kernel correctly; the versions "
+                          "between are not tested.  Fix: pip install -U 'nvidia-cuda-nvrtc-cu12>=12.9,<13' "
+                          "(kernels then compile again).", stacklevel=2)
         _IDENT.append(f"nvrtc|{a.value}.{b.value}|{rp}|{stamp}")
     return _IDENT[0]
 

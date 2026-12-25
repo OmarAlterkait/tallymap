@@ -411,8 +411,26 @@ EW = {
     "bitcast_convert_type": b_bitcast, "reduce_precision": b_reduce_precision,
 }
 
+
+# a tie of two zeros gives +0 for max and -0 for min, as sj_fmax and sj_fmin do; numpy gives one of the operands
+def _fold_max(a, b):
+    return np.where((a == 0) & (b == 0), a + b, np.maximum(a, b)) if a.dtype.kind == "f" else np.maximum(a, b)
+
+
+def _fold_min(a, b):
+    return np.where((a == 0) & (b == 0), -(-a - b), np.minimum(a, b)) if a.dtype.kind == "f" else np.minimum(a, b)
+
+
 _FOLD = {"add": np.add, "sub": np.subtract, "mul": np.multiply, "neg": np.negative,
-         "max": np.maximum, "min": np.minimum, "abs": np.abs}
+         "max": _fold_max, "min": _fold_min, "abs": np.abs}
+
+
+def _fold_convert(v, dt):
+    """A known scalar in another type.  Float to integer as lax: NaN gives 0, the rest is clamped (numpy wraps)."""
+    if v.dtype.kind == "f" and _isint(dt):
+        i, x = np.iinfo(dt), float(v)
+        v = np.asarray(0 if x != x else i.max if x >= i.max else i.min if x <= i.min else int(x), dt)
+    return v.astype(dt)
 
 
 _LAZY_EW = ("add", "sub", "mul", "neg", "max", "min", "convert_element_type")
@@ -444,7 +462,7 @@ def _ew_rule(em, eqn, ins, **p):
         if name in _FOLD or name == "convert_element_type" or (name == "div" and _isf(dt)):
             with np.errstate(all="ignore"):
                 if name == "convert_element_type":
-                    r = np.asarray(ins[0].cval).astype(dt)
+                    r = _fold_convert(np.asarray(ins[0].cval), dt)
                 elif name == "div":
                     r = np.asarray(np.divide(ins[0].cval, ins[1].cval)).astype(dt)
                 else:
