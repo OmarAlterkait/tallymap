@@ -4,6 +4,41 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## 0.9.7 - 2026-12-24
+
+Tested on CPU: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, all pass (GCC 11.4, AMD Zen 3).
+Not repeated on a GPU: the code generated for GPUs is the same, byte for byte, as that of 0.9.6 for every kernel that
+the suite builds.
+
+One fix for the CPU target. No API change. Kernels compile again on first use.
+
+### Fixed
+
+- On the CPU, with no error or warning: a loop that updates two or more integers side by side (a product, a sum, a
+  difference) could give a wrong number when one of them is also read behind the loop before its last conversion to
+  another integer type.
+  - Seen with GCC 11.4 and 11.5; other versions were not tested. Of 1,620 small C++ loops written for this, 60 were
+    wrong with GCC 11.4 and the options of the CPU target. In programs it is rare: one of 1,750 random programs, with
+    x64, in a development version. Results from a GPU and of `backend='xla'` are not touched.
+  - The cause: the loop vectoriser takes that number from scalar statements which run fewer rounds than the loop.
+  - The fix: the CPU target builds with `-fno-tree-loop-vectorize` on every GCC; none of the 1,620 is wrong with it. No
+    earlier release has the option. In an older release, add it to the second line of the script under 0.9.5.
+  - The price, measured with the development version: four large programs with many branches take 6, 15, 27 and 42 %
+    longer. Five small ones (random walks, a gradient, layers and tables of 64 x 64) take between 4 % less and 7 % more,
+    which is near the noise.
+
+### Known issues
+
+These remain; each is described under the release named.
+
+- An emit index of a 64-bit type is cut to 32 bits on every backend (0.9.5).
+- NVRTC 12.1 can compile a very large GPU kernel wrongly; use 12.9 (0.9.5; since 0.9.6 a warning names it).
+- On JAX 0.6.2, compiled JAX gets some chains of integer conversions wrong, and `backend='xla'` with it (0.9.4).
+- `backend='xla'` on a CPU: the memory stated for a bfloat16 `Sum` can be too low (0.9.3).
+- `backend='xla'` with x64 on a GPU: on JAX 0.6.2 the memory stated for the jvp of some fixed-point `Sum`s is too low;
+  `tests/cellbytes.py` with `--x64` fails on a GPU (0.9.3).
+- `backend='xla'`: the float fields of a `Records` output take more memory than they need (0.9.2).
+
 ## 0.9.6 - 2026-12-24
 
 Tested: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, on CPU (GCC 11.4), a 2080 Ti and an A100
@@ -12,7 +47,8 @@ JAX 0.12.0.1, the `tests/edge.py` case that reads a table of 2^31 elements (out 
 
 Conversions to integers are fixed, and an old NVRTC is reported. No API change. The first and third of the known issues
 listed under 0.9.5 remain (64-bit emit indices; NVRTC 12.1), as do those of 0.9.3 and 0.9.4. Kernels compile again on
-first use.
+first use. The fault of the CPU target repaired in 0.9.7 (wrong integers behind a vectorised loop) is still in this
+release.
 
 ### Fixed
 

@@ -3558,6 +3558,9 @@ def _(b):
         return r.returncode == 1
     if wrong(opts):
         raise Fail("wrong sums with the options of the CPU target")
+    opts = [o for o in opts if o != "-fno-tree-loop-vectorize"]  # the loop vectoriser on: with the option, then without
+    if wrong(opts):
+        raise Fail(f"wrong sums with the loop vectoriser and {opt}")
     mac = subprocess.run([cxx, "-dM", "-E", "-x", "c++", "-"], input="", capture_output=True, text=True).stdout
     v = {k: x for k, x in re.findall(r"#define (__clang__|__GNUC__|__GNUC_MINOR__) (\d+)", mac)}
     name = "clang" if "__clang__" in v else f"GCC {v.get('__GNUC__')}.{v.get('__GNUC_MINOR__')}"
@@ -3566,6 +3569,41 @@ def _(b):
     if name != "clang" and wrong([o for o in opts if o != opt]):
         return f"{name}: right, and wrong without {opt}"
     if name in ("GCC 10.3", "GCC 11.4", "GCC 11.5"):
+        raise Fail(f"{name} is right without {opt} too: the file no longer shows the fault")
+    return f"right; the other half is skipped: {name} is not affected"
+
+
+@case("host kernel options: GCC reads the right round behind a vectorised loop (tests/liveout.cc)", ["auto"])
+def _(b):
+    import platform
+    import subprocess
+    import tempfile
+
+    from tallymap.backends.kernel import compile as C
+    from tallymap.backends.kernel import host as H
+    cxx, src = C.host_cxx(), os.path.join(os.path.dirname(os.path.abspath(__file__)), "liveout.cc")
+    opt, opts = "-fno-tree-loop-vectorize", [o for o in H.options() if o != "-shared"]
+
+    def wrong(opts):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "a")
+            r = subprocess.run([cxx, *opts, src, "-o", exe], capture_output=True, text=True)
+            if r.returncode:
+                raise Fail(f"{cxx} does not build it: {r.stderr[-300:]}")
+            r = subprocess.run([exe], capture_output=True, text=True)
+        if r.returncode not in (0, 1) or "of 34 wrong" not in r.stdout:
+            raise Fail(f"exit {r.returncode}: {r.stdout!r}")
+        return r.returncode == 1
+    if wrong(opts):
+        raise Fail("wrong numbers with the options of the CPU target")
+    mac = subprocess.run([cxx, "-dM", "-E", "-x", "c++", "-"], input="", capture_output=True, text=True).stdout
+    v = {k: x for k, x in re.findall(r"#define (__clang__|__GNUC__|__GNUC_MINOR__) (\d+)", mac)}
+    name = "clang" if "__clang__" in v else f"GCC {v.get('__GNUC__')}.{v.get('__GNUC_MINOR__')}"
+    if (opt in opts) != (name != "clang"):
+        raise Fail(f"{name} is given {opts}")
+    if name != "clang" and wrong([o for o in opts if o != opt]):
+        return f"{name}: right, and wrong without {opt}"
+    if name in ("GCC 11.4", "GCC 11.5") and platform.machine() in ("x86_64", "AMD64"):
         raise Fail(f"{name} is right without {opt} too: the file no longer shows the fault")
     return f"right; the other half is skipped: {name} is not affected"
 

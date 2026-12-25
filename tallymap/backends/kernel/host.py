@@ -228,7 +228,10 @@ def options():
     # GCC 10 and 11 (seen with 10.3, 11.4 and 11.5) at -O3 for a CPU with AVX2 can vectorise a loop that picks its
     # source array by a flag into one that reads the wrong array for some elements: silent wrong values
     # (tests/ifconvert.cc).  Newer versions could not be tested, so every GCC gets the option; clang does not list it
-    return OPTS + ([] if "#define __clang__ " in _macros() else ["-fno-tree-loop-if-convert"])
+    # -fno-tree-loop-vectorize: GCC 11.4 and 11.5 can vectorise two or more integers updated side by side in a loop and then
+    # give one of them, read behind the loop as it was before its last conversion, from too early a round
+    # (tests/liveout.cc).  It makes the option above idle; that one stays for a build with the vectoriser
+    return OPTS + ([] if "#define __clang__ " in _macros() else ["-fno-tree-loop-if-convert", "-fno-tree-loop-vectorize"])
 
 
 def compiler_identity():
