@@ -4,6 +4,19 @@ All notable changes. Versions follow [SemVer](https://semver.org/) 0.x: until 1.
 API, and only after one minor release in which the old form still works and warns. Patch releases never change
 the API. The release policy for JAX versions is in `docs/maintenance.md`.
 
+## Unreleased
+
+### Added
+
+- `schedule='pool'` (kernel backend, CUDA): the live items wait in global memory, each launch moves every one by one
+  loop step, and between launches they are sorted by the group the item states with `tm.group_key(k)`, so the threads
+  of a warp do like work. For costly, divergent steps: 1.7x to 2.7x faster than `'step'` on three such walks, 2.5x
+  (jvp 3.8x) on a toy (A100). For cheap steps it is slower: 1.4x to 17x on `benchmarks/vs_jax` from 64k items.
+  Integer and exact sums, Records and per-item results are bitwise those of the other schedules. A plain float `Sum`
+  of very many emits per cell rounds more (`docs/design_notes.md`). An adjoint and the CPU run `'step'`; with `spawn`
+  it raises.
+- `tm.output_memory`, `cell_bytes`, `max_cells` and `call_memory` take `schedule=`: `'pool'` adds its pool's bound.
+
 ## 0.9.7 - 2026-12-24
 
 Tested on CPU: the full suite on JAX 0.6.2 and 0.12.0.1, with and without `--x64`, all pass (GCC 11.4, AMD Zen 3).

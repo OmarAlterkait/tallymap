@@ -39,18 +39,20 @@ Tally like a pseudo-random-number-generator key costs one loop carry and buys:
   checked statically on the jaxpr (`_rewrite.check_tallies`): forked or dropped tallies, reads, tallies closed
   over by loops, and branches that disagree raise `TallyError` at trace time.
 
-The only item-level primitives are `tallymap_emit` and `tallymap_spawn` (`_tally.py`).
+The item-level primitives are `tallymap_emit`, `tallymap_spawn`, `tallymap_claim` (a Records slot) and `tallymap_group`
+(an identity that states the item's group) (`_tally.py`).
 
 ### 1b. No init / step / done for the user
 
-The CUDA kernel builder finds the outer loop itself. There are two schedules, chosen with the public option
-`schedule=`. The **item schedule** (the default) runs one whole item on a persistent thread (the item's loops
-become C loops), then the thread claims the next item. The **step schedule** (`schedule='step'`) refills a thread
-with a new item at loop-STEP granularity, so a thread whose item has finished does not idle until the longest
-item in its warp ends (GPU path tracing calls this path regeneration). It splits an item with exactly ONE
-top-level while loop into pre / cond / body / post (`backends/kernel/kernel.py::_split`); `schedule='step'` on an
-item it cannot split raises `UnsupportedError` and says why (`kernel.split_blocker`: the number of top-level while
-loops, or the loop constant that cannot cross the split). Kernels derived from the item (jvp, dual lanes, an
+The CUDA kernel builder finds the outer loop itself. There are three schedules, chosen with the public option
+`schedule=` (the third, the pool schedule, is described after the first two). The **item schedule** (the default)
+runs one whole item on a persistent thread (the item's loops become C loops), then the thread claims
+the next item. The **step schedule** (`schedule='step'`) refills a thread with a new item at loop-STEP
+granularity, so a thread whose item has finished does not idle until the longest item in its warp ends (GPU
+path tracing calls this path regeneration). It splits an item with exactly ONE top-level while loop into pre / cond /
+body / post (`backends/kernel/kernel.py::_split`); `schedule='step'` on an item it cannot split raises
+`UnsupportedError` and says why (`kernel.split_blocker`: the number of top-level while loops, or the loop constant
+that cannot cross the split). Kernels derived from the item (jvp, dual lanes, an
 adjoint) use the step schedule wherever they split and the item schedule otherwise; every kernel record
 in `tm.diagnostics()['kernels']` names the schedule that ran. Spawn works under both. (A warp is the group of 32
 GPU threads that execute together on NVIDIA hardware.)
@@ -92,6 +94,32 @@ threads); it loses by up to 1.6x on uniform or interaction-bound items, and by 1
 where its 218k resident threads leave about one item each and there is nothing to refill.  No structural rule
 picks the faster schedule on both GPUs, and a rule on items per resident thread would need a fitted threshold
 (occupancy and divergence both move it): the schedule is the user's choice, measured on their workload.
+
+The **pool schedule** (`schedule='pool'`, `kernel.POOL`, `pool_rounds` in `shim.cc`) keeps the live items in global
+memory instead of on threads, up to 2^20 slots. A slot holds what the step schedule keeps in registers from step to
+step (the loop's carries, the values that outlive its start) and the item's number, in 16-byte columns. One launch of
+the kernel, a round, moves each live item by one step; an item that ends writes its results and frees its slot, and the
+next items start there. Between two rounds the slots are counted by group on the GPU, the host turns the counts into
+offsets, and a counting sort writes the order in which the next round's threads take the slots, so a warp steps items of
+one group. The items do not move, only the order does. The group is what the item stated last with `tm.group_key`, an
+identity on an integer (a value and not an option, since a jvp and `max_steps` change the carry's layout). When nothing
+is left to start and the live items are at most a quarter of the threads the GPU holds, a last round runs each to its
+end.
+Per-item results, integer and exact sums and Records are bitwise those of the other schedules, because none of them
+depends on when an item runs. The pool's memory is part of the memory statements (`schedule=`): at most 256 MiB and an
+eighth of what is free; fewer slots cost time only.
+A plain float32 `Sum` can lose accuracy: a small output is summed per block first, and a round ends that sum, so the
+large total takes many small additions. The random walk of `benchmarks/vs_jax` (`low`, 512k items, 26M emits into 64
+cells) is 2.0e-4 from the exact sum under the pool and 2e-6 under the other two. `Sum(fixed_point=True)` is not touched.
+An adjoint runs the step schedule: its loop state is its checkpoint buffer. The CPU runs it too.
+Measured on an A100 (loop time only): three walks of 3.7, 10 and 6.4 steps per item whose step is a costly search in the
+tables of the region the item is in, grouped by region, 4M items: 2.03x, 1.72x and 2.72x faster than the step
+schedule; without a group 1.47x, 1.36x and 1.34x. With 1M items the first is 1.74x: the pool is filled once and drains.
+A toy with eight kinds of costly work: 2.5x forward and 3.8x jvp with the group, no gain without.
+A step that costs little or is the same for every item gains nothing and pays for the memory traffic and the rounds.
+On the `benchmarks/vs_jax` problems that do not spawn (forward and jvp, no group stated, A100, jit wall time) the pool
+takes 1.4 to 17 times the step schedule's time with 64k to 512k items. With up to 16k items it takes 0.75 to 1.07 times:
+they all go in the one last round, which runs each to its end. So `'step'` stays, and the pool is an explicit request.
 
 Event scheduling of the step loop was implemented and is removed. It cut the step body at its most expensive
 top-level `cond` and let each warp run ONE branch per round, chosen online by a ski-rental rule. It won only on

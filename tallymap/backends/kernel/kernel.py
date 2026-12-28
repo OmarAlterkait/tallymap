@@ -6,7 +6,8 @@ Buffers (one by-value struct of pointers): [per-item inputs] [broadcast inputs] 
 | results: [sum tallies] [scratch accumulators (fixed point: u64 low words, i32 carry words, u32 flags;
            exact: DENSE_WORDS int64 words per bin, then flag bits)]
            [claim counter u64] [stats i32[5]]
-           [spawn: queue leaves, seq, qctl] [per-item results].
+           [spawn: queue leaves, seq, qctl] [per-item results]
+           [schedule='pool': the slots' state, their groups, the round's order, the groups' counts].
 N (the item count) is a kernel ARGUMENT: one cubin serves every N.
 """
 import numpy as np
@@ -344,13 +345,19 @@ def privatised(tallies, budget=PRIV_BYTES):
 
 def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda", fast=False):
     """-> (CUDA source, Layout).  p: tallymap._api.ItemProgram.  Its jaxpr is first rewritten into the
-    canonical primitives (canon.py).  schedule: 'item' (one whole item per thread at a time) | 'step' (the step
+    canonical primitives (canon.py).  schedule: 'item' (one whole item per thread at a time) | 'step' | 'pool' (that
     schedule wherever the program splits, else 'item'; strict: raise when it does not split).  Layout.mode is the
     schedule that ran; Layout.splittable says whether the program splits (error hints)."""
     import dataclasses
 
     from .canon import canonical
     p = dataclasses.replace(p, cj=canonical(p.cj))
+    sp = _split(p.cj) if schedule in ("step", "pool") else None
+    if sp is None and strict:
+        raise CodegenError(f"schedule={schedule!r}: {split_blocker(p.cj.jaxpr)}.  Pass schedule='item' (the default).")
+    pool = schedule == "pool" and sp is not None
+    if pool and p.spawn is not None:
+        raise CodegenError("schedule='pool' with spawn is not supported (internal error)")
     em = Emitter()
     em.fast = fast                 # cuda_math='fast': FMA-contractible f32 / f64 arithmetic (op_table.b_add ...)
     em.where = p.where
@@ -371,6 +378,9 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
     base_in, base_par, base_arg = [], ["const SjParams& P", "const i64 item"], ["P", "item"]
     base_par += [f"{_acc_t(p.tallies[k])}* const sj_acc{k}" for k in outs]
     base_arg += [f"sj_acc{k}" for k in outs]
+    if pool:                       # (the item's group for its next step: _tally.group_key)
+        base_par.append("i32& sj_key")
+        base_arg.append("sj_key")
     for k, s in enumerate(p.tallies):
         base_in.append(VTally(k, tuple(s.lead) + (s.S,), s.dtype))
     for i, (sh, dt, impl) in enumerate(pav):
@@ -391,6 +401,14 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
     em.hooks["tallymap_spawn"] = lambda em_, eqn, ins: _spawn_rule(em_, p, ins, pav)
     claims = {}                    # Records one-pass: claim token (key tally) slot -> its counter (SJ_APPC index)
     em.hooks["tallymap_claim"] = lambda em_, eqn, ins, r: _claim_rule(em_, p, ins, claims)
+    L.keyed = False                # does the item state a group (the pool sorts by it)
+
+    def group(em_, eqn, ins):      # the identity; under schedule='pool' the value is also the item's group
+        if pool:
+            em_.line(f"sj_key = (i32)({elem(ins[0], [])});")
+            L.keyed = True
+        return ins[0]
+    em.hooks["tallymap_group"] = group
     L.cjs = {}
     fdefs = []
 
@@ -424,11 +442,9 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         return f"  {ctype(dt)} {prefix}{j}{'' if sh == () else f'[{max(1, _size(sh))}]'};{fill_decl(f'{prefix}{j}')}\n"
 
     L.splittable = split_blocker(p.cj.jaxpr) is None
-    sp = _split(p.cj) if schedule == "step" else None
-    if sp is None and schedule == "step" and strict:
-        raise CodegenError(f"schedule='step': {split_blocker(p.cj.jaxpr)}.  Pass schedule='item' (the default).")
-    L.mode = "step" if sp is not None else "item"
+    L.mode = "item" if sp is None else schedule
     decls, step_calls = "", None
+    slot = []                      # schedule='pool': the variables a slot holds, (name, shape, dtype)
     if sp is None:
         res, ospec = function("item", p.cj, [(None, v) for v in base_in])
         ys_names = [f"y{j}" for j in range(len(yav))]
@@ -448,6 +464,7 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
                 kvals.append(r)                                  # a tally carry stays virtual
             else:
                 decls += svar("k", j, spc)
+                slot.append((f"k{j}", spc[0], spc[1]))
                 kvals.append(_val(f"k{j}", spc[0], spc[1], spc[2]))
                 pre_args.append(f"k{j}")
         for j, (v, r, spc) in enumerate(zip(sp["state"], res[len(init):], ospec[len(init):])):
@@ -455,6 +472,7 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
                 env[v] = r
             else:
                 decls += svar("s", j, spc)
+                slot.append((f"s{j}", spc[0], spc[1]))
                 env[v] = _val(f"s{j}", spc[0], spc[1], spc[2])
                 pre_args.append(f"s{j}")
         start = f"sj_pre({', '.join(base_arg + pre_args)});"
@@ -471,8 +489,8 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
             if isinstance(x, (VTally, Table)) or (isinstance(x, Scalar) and x.cval is not None) or \
                     not isinstance(x, (Scalar, Local)):
                 if not isinstance(x, (VTally, Table, Scalar, Local)):
-                    raise CodegenError(f"schedule='step': a loop constant of kind {type(x).__name__} cannot cross "
-                                       "the step schedule's split.  Pass schedule='item' (the default).")
+                    raise CodegenError(f"schedule={schedule!r}: a loop constant of kind {type(x).__name__} cannot "
+                                       "cross the schedule's split.  Pass schedule='item' (the default).")
                 return None, x, None
             sh, dt = tuple(x.shape), x.dtype
             return _decl(name, sh, dt), _val(name, sh, dt, x.key_impl), (x.name if isinstance(x, Local) else x.text)
@@ -537,7 +555,8 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
     nin = base_const + len(L.consts)
     L.n_in = nin
     # the result buffers, written once: L.res[i] = (shape, dtype, per_item) of buffer nin + i (run() builds the FFI
-    # results from it, the item axis prepended where per_item), and each L.r_* is a buffer's index in P.p[]
+    # results from it, the item axis prepended where per_item, the pool's slot axis where it is "slot"), and each L.r_*
+    # is a buffer's index in P.p[]
     L.res = []
 
     def result(shape, dt, per_item=False):
@@ -556,6 +575,15 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
         L.r_qctl = result((8 * QCTL_STRIDE,), np.uint32)   # the queue's control words, one line each
     L.n_zero = len(L.res)                                   # (the shim zeroes these before the launch)
     L.r_ys = [result(sh, dt, per_item=True) for sh, dt, _ in yav]
+    L.slot_bytes = 0
+    if pool:                                                # the pool: the shim finds these four as the LAST results
+        cols, load, store = _slot_layout(slot)
+        L.r_pool = result((4 * cols,), np.uint32, per_item="slot")          # the slots' state, 16-byte columns
+        result((), np.int32, per_item="slot")               # each slot's group (SJ_GROUPS: free)
+        result((), np.int32, per_item="slot")               # the round's order: live slots by group, then free ones
+        groups = POOL_GROUPS if L.keyed else 1
+        result((groups + 1,), np.uint32)                    # the groups' counts, then their first places
+        L.slot_bytes = 16 * cols + 8
     r = nin + len(L.res)
     if r > SJ_MAXP:
         raise CodegenError(f"too many buffers ({r} > {SJ_MAXP}: the kernel parameter struct would exceed the "
@@ -672,6 +700,11 @@ def build_source(p, *, block=BLOCK, schedule="item", strict=False, target="cuda"
                        + "\n  ".join(lines_) + "\n}")
     if spawn is not None:
         flags |= 4         # grid is not capped by N (children)
+    if pool:
+        flags |= 8         # sj_main is one round of the pool
+        src.append(f"#define SJ_GROUPS {groups}\n#define SJ_POOL ((uint4*)P.p[{L.r_pool}])\n"
+                   f"#define SJ_GROUP ((i32*)P.p[{L.r_pool + 1}])\n#define SJ_ORDER ((i32*)P.p[{L.r_pool + 2}])\n"
+                   f"#define SJ_COUNT ((u32*)P.p[{L.r_pool + 3}])\n" + POOL)
     L.flags = flags
     if em.n_brk:
         src.append(BRK)
@@ -831,9 +864,131 @@ extern "C" __global__ void __launch_bounds__({block}) sj_main(const SjParams P, 
 {chr(10).join(acc_flush)}
 }}
 """
+    if pool:
+        # one round (POOL): thread i takes slot SJ_ORDER[i].  The first R.live slots hold an item before its next step;
+        # the others are free and take the items from R.started on.  The item takes R.steps steps (one, or all it has
+        # left when nothing waits for its slot) and goes back to its slot, or ends: its results are written, the slot
+        # is free.  A new item reaches the loop's predicate first, so one that takes no step ends there.
+        c_cond, c_body, c_post = step_calls
+        begin = f"item = R.started + (i - (i64)R.live); t = (u64)item; {start}"
+        if p.nact is not None:
+            begin = f"""item = R.started + (i - (i64)R.live); t = (u64)item;
+      if (item >= sj_nlim) {{
+{yzero}
+        live = false;
+      }} else {{ {start} }}"""
+        main = f"""
+extern "C" __global__ void __launch_bounds__({block}) sj_main(const SjParams P, const i64 n_items, const SjRound R) {{
+{chr(10).join(acc_decl)}
+{nlim}{decls}  const i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x, M = (i64)R.slots;
+  if (i < (i64)R.run) {{
+    const i64 sl = R.started == 0 ? i : (i64)SJ_ORDER[i];
+    i64 item; u64 t; i32 sj_key = 0, sj_it = 0;
+    bool live = true, fresh = i >= (i64)R.live;
+    if (fresh) {{
+      {begin}
+    }} else {{
+{load}
+      item = (i64)sj_it; t = (u64)item; sj_key = SJ_GROUP[sl];
+    }}
+    for (i64 n = 0; live;) {{
+      if (!fresh) {{ {c_body} ++n; }}
+      fresh = false;
+      {c_cond}
+      if (!sj_pr) {{
+        {c_post}
+{ywrite}
+        live = false;
+      }} else if (n >= R.steps) break;
+    }}
+    if (live) {{
+      sj_it = (i32)item;
+{store}
+    }}
+    SJ_GROUP[sl] = live ? (sj_key & (SJ_GROUPS - 1)) : SJ_GROUPS;
+  }}
+{chr(10).join(acc_flush)}
+}}
+"""
     src.append(main)
     L.prims = sorted(em.prims)
     return "\n".join(src), L
+
+
+# schedule='pool'.  The live items are not on threads but in a pool of R.slots slots in global memory, and one launch of
+# sj_main (a ROUND) moves each of them by one step.  Between two rounds the shim counts the slots per group (sj_count),
+# turns the counts into first places on the host, and writes the round's order (sj_order): the live slots group by
+# group, then the free ones, which the next items take.  So the 32 threads of a warp step items of one group.  An item
+# keeps its slot; only the order moves.  The order is free within a group, and nothing an item computes depends on it.
+POOL_GROUPS = 1024            # groups that are kept apart (a power of two: a key's low bits; more share a group)
+POOL_SLOTS = 1 << 20          # slots at most
+POOL_BYTES = 1 << 28          # the pool's device memory at most (_memory states it)
+SLOT_INLINE = 16              # words: a larger array of a slot is copied by a loop, not word by word
+POOL = r"""
+struct SjRound { i64 started, steps; i32 slots, live, run, pad; };
+template <class T> union SjWords { T t; u32 w[(sizeof(T) + 3) / 4]; };
+extern "C" __global__ void sj_count(const SjParams P, const i64 n_items, const SjRound R) {
+  __shared__ u32 c[SJ_GROUPS + 1];
+  for (int j = threadIdx.x; j <= SJ_GROUPS; j += blockDim.x) c[j] = 0u;
+  __syncthreads();
+  for (i64 s = (i64)blockIdx.x * blockDim.x + threadIdx.x; s < R.slots; s += (i64)gridDim.x * blockDim.x)
+    atomicAdd(&c[SJ_GROUP[s]], 1u);
+  __syncthreads();
+  for (int j = threadIdx.x; j <= SJ_GROUPS; j += blockDim.x) if (c[j]) atomicAdd(&SJ_COUNT[j], c[j]);
+}
+extern "C" __global__ void sj_order(const SjParams P, const i64 n_items, const SjRound R) {
+  __shared__ u32 c[SJ_GROUPS + 1];
+  const i64 B = blockDim.x;
+  for (i64 b = (i64)blockIdx.x * B; b < R.slots; b += (i64)gridDim.x * B) {      // a block's slots, B at a time
+    for (int j = threadIdx.x; j <= SJ_GROUPS; j += blockDim.x) c[j] = 0u;
+    __syncthreads();
+    const i64 s = b + threadIdx.x;
+    const bool in = s < R.slots;
+    const i32 g = in ? SJ_GROUP[s] : 0;
+    const u32 r = in ? atomicAdd(&c[g], 1u) : 0u;
+    __syncthreads();
+    for (int j = threadIdx.x; j <= SJ_GROUPS; j += blockDim.x) if (c[j]) c[j] = atomicAdd(&SJ_COUNT[j], c[j]);
+    __syncthreads();
+    if (in) SJ_ORDER[c[g] + r] = (i32)s;
+    __syncthreads();
+  }
+}
+"""
+
+
+def _slot_layout(slot):
+    """a pool slot: word 0 the item, then each variable of `slot` ((name, shape, dtype)) in 32-bit words (a value
+    narrower than a word takes one).  -> (16-byte columns, the C lines that load a slot, those that store it).  Column c
+    of slot sl is SJ_POOL[c * M + sl]: threads that read scattered slots read 16 bytes of each, not 4."""
+    n, small, big = 1, [("sj_it", "i32", 0, 1)], []
+    for name, sh, dt in slot:
+        ct, size, w = ctype(dt), _size(sh), max(1, np.dtype(dt).itemsize // 4)
+        if size * w > SLOT_INLINE:
+            big.append((name, ct, size, w))
+            continue
+        for e in range(size):
+            small.append((name if sh == () else f"{name}[{e}]", ct, n, w))
+            n += w
+    cols = (n + 3) // 4
+    load = [f"      const uint4 q{c} = SJ_POOL[{c} * M + sl];" for c in range(cols)]
+    store = [f"      uint4 q{c} = make_uint4(0u, 0u, 0u, 0u);" for c in range(cols)]
+
+    def move(lhs, ct, w, at):                 # -> the C blocks that read / write one value in the words at(0 .. w - 1)
+        return (f"{{ SjWords<{ct}> v; " + " ".join(f"v.w[{k}] = {at(k)};" for k in range(w)) + f" {lhs} = v.t; }}",
+                f"{{ SjWords<{ct}> v; v.w[0] = 0u; v.t = {lhs}; " + " ".join(f"{at(k)} = v.w[{k}];" for k in range(w))
+                + " }")
+    for lhs, ct, i, w in small:
+        ld, st = move(lhs, ct, w, lambda k, i=i: f"q{(i + k) // 4}.{'xyzw'[(i + k) % 4]}")
+        load.append("      " + ld)
+        store.append("      " + st)
+    store += [f"      SJ_POOL[{c} * M + sl] = q{c};" for c in range(cols)]
+    for name, ct, size, w in big:                       # (from a column of its own on)
+        ld, st = move(f"{name}[e]", ct, w, lambda k, w=w, c=cols: (f"((u32*)&SJ_POOL[({c} + (e * {w} + {k}) / 4) * M + "
+                                                                   f"sl])[(e * {w} + {k}) % 4]"))
+        load.append(f"      for (int e = 0; e < {size}; ++e) {ld}")
+        store.append(f"      for (int e = 0; e < {size}; ++e) {st}")
+        cols += (size * w + 3) // 4
+    return cols, "\n".join(load), "\n".join(store)
 
 
 # the carry-word ("wide") fixed-point accumulator: a bin is an int64 low word (two's complement, wrapping) plus an

@@ -24,7 +24,7 @@ from ..._jaxpr import call_jaxpr, cond_branches, is_dropvar, scan_parts, while_p
 
 ENABLE = True        # TEST-ONLY A/B control: False = no ranges (every index clamped and normalised, as before)
 # primitives whose result k IS operand k (measurement markers and the like may register here)
-PASS_THROUGH = set()
+PASS_THROUGH = {"tallymap_group"}
 
 
 def _np(dt):

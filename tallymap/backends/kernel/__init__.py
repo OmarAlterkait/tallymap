@@ -27,6 +27,7 @@ from ..._compat import key_impl
 from ..._jaxpr import digest
 from . import codegen, ranges
 from . import compile as C
+from . import kernel as K
 from .codegen import CodegenError, is_key_dtype
 from .kernel import BLOCK, build_source
 
@@ -56,7 +57,7 @@ def _key(p, opts):
                   for s in p.tallies),
             p.nP, p.nB, p.trunc, None if p.spawn is None else int(p.spawn.capacity), p.nact, p.rec,
             tuple(sorted(opts.items())),
-            codegen.FILL, codegen.INPLACE, codegen.GUARDED, ranges.ENABLE)     # (test-only switches: the source)
+            codegen.FILL, codegen.INPLACE, codegen.GUARDED, ranges.ENABLE, K.POOL_GROUPS)   # (test-only: the source)
 
 
 # 'fast' (opt-in; validated statistically, never bitwise): approx's div / sqrt plus FMA contraction of every f32 / f64
@@ -100,7 +101,24 @@ def schedule_note(L):
     return s + "."
 
 
+def pool_slots(N, slot_bytes):
+    """schedule='pool': how many slots a launch of N items keeps.  Every item where they are few; else a power of two
+    (so that the count, a shape XLA compiles, does not follow every change of the free memory) that is at most
+    POOL_SLOTS and whose slots fit in POOL_BYTES and in an eighth of what JAX's pool has free.  Fewer slots cost time
+    only."""
+    room = K.POOL_BYTES
+    st = jax.local_devices()[0].memory_stats() or {}
+    if "bytes_limit" in st:
+        room = min(room, max(0, st["bytes_limit"] - st.get("bytes_in_use", 0)) // 8)
+    most = min(K.POOL_SLOTS, max(1, room // slot_bytes))
+    return max(1, N) if N <= most else 1 << (most.bit_length() - 1)
+
+
 def kernel(p, **opts):
+    if opts.get("schedule") == "pool" and (opts.get("target") == "cpu" or "vjp" in p.tag or "adj" in p.tag):
+        # the CPU has no warps to fill; an adjoint's loop state is its checkpoint buffer (2C + 1 states per item), too
+        # much to keep for every slot and to move at every step
+        opts["schedule"] = "step"
     k = _key(p, opts)
     kern = _KERNELS.get(k)
     if kern is None:
@@ -133,7 +151,9 @@ def run(p, pi, bc, target="cuda", cuda_math="approx", schedule="item", ndev=1, *
     """schedule: 'item' (DEFAULT: a thread runs one whole item at a time) | 'step' (a thread is refilled with a new
     item at loop-STEP granularity: the item program must have exactly one top-level while loop, else
     UnsupportedError; a program derived from it (jvp, lanes, an adjoint) uses the step schedule
-    where it splits and the item schedule otherwise; tm.diagnostics()['kernels'][i]['schedule'] is what ran).
+    where it splits and the item schedule otherwise; tm.diagnostics()['kernels'][i]['schedule'] is what ran) |
+    'pool' (the live items wait in global memory and every launch moves each by one step, sorted by the group the item
+    states with tallymap.group_key: kernel.POOL; what 'step' needs; an adjoint and the CPU run 'step').
     Measurements: docs/design_notes.md section 1b.
     cuda_math: 'approx' (DEFAULT: div.full / sqrt.approx / rsqrt.approx, the PTX XLA:GPU itself emits for f32;
     measured 1.5x fwd / 1.65x jvp faster than ieee; validated by the pre-registered compare runs,
@@ -144,8 +164,8 @@ def run(p, pi, bc, target="cuda", cuda_math="approx", schedule="item", ndev=1, *
     math = cuda_math or "approx"
     if target == "cpu":
         math = "ieee"                       # (no approx PTX on the host: every operation is IEEE)
-    # strict: the user's own item program (tag 'primal') must split under schedule='step'
-    kern = kernel(p, target=target, schedule=schedule, strict=schedule == "step" and p.tag == "primal", math=math)
+    # strict: the user's own item program (tag 'primal') must split under schedule='step' / 'pool'
+    kern = kernel(p, target=target, schedule=schedule, strict=schedule != "item" and p.tag == "primal", math=math)
     L = kern.L
     N = int(pi[0].shape[0])
     consts = []
@@ -156,7 +176,8 @@ def run(p, pi, bc, target="cuda", cuda_math="approx", schedule="item", ndev=1, *
             _, fn, k, shape, dt = c
             consts.append(jnp.asarray(L.cjs[fn].consts[k]).astype(dt).reshape(shape))
     args = [_phys_in(jnp.asarray(x)) for x in pi] + [_phys_in(jnp.asarray(x)) for x in bc] + consts
-    rs = [jax.ShapeDtypeStruct(((N,) if per_item else ()) + sh, dt) for sh, dt, per_item in L.res]   # (build_source)
+    lead = {False: (), True: (N,), "slot": (pool_slots(N, L.slot_bytes),) if L.slot_bytes else ()}
+    rs = [jax.ShapeDtypeStruct(lead[per_item] + sh, dt) for sh, dt, per_item in L.res]               # (build_source)
     if target == "cpu":
         from . import host
         call = jax.ffi.ffi_call(host.TARGET, rs, has_side_effect=False)

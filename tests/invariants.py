@@ -340,6 +340,104 @@ def _(b):
     return "step: present; item: absent"
 
 
+def pool_item(n_arr, keyed):
+    """zero-step items, unequal lengths, a carry of every width (bool, 8 / 16 / 32-bit, a key, n_arr floats) and a value
+    that outlives the loop's start; exact sums, integer sums and records"""
+    def item(t, x, key, tab):
+        n = jnp.where(bits(key, 0) % 5 < 2, 0, bits(key, 1) % 17).astype(jnp.int32)
+        late = x * tab[bits(key, 2) % NB]                               # (read after the loop only)
+
+        def body(c):
+            k, odd, small, short, g, kk, h, t = c
+            u = bits(kk, k)
+            g = (u % 5000).astype(jnp.int32)                            # (more groups than the pool keeps apart)
+            v = x * tab[u % NB] * jnp.where(odd, 0.5, 1.25).astype(x.dtype)
+            t = t.add("E", (u % NB).astype(jnp.int32), v).add("C", (u % NB).astype(jnp.int32), 1)
+            t = t.append("r", {"v": v, "k": k, "s": small.astype(jnp.int32) + short}, when=u % 3 == 0)
+            return (k + 1, ~odd, (small + u.astype(jnp.uint8)).astype(jnp.uint8), (short - k).astype(jnp.int16),
+                    tm.group_key(g) if keyed else g, jax.random.fold_in(kk, 7), h.at[k % n_arr].add(v), t)
+        k, odd, small, short, g, kk, h, t = lax.while_loop(
+            lambda c: c[0] < n, body, (jnp.int32(0), bits(key, 3) % 2 == 0, jnp.uint8(250), jnp.int16(3), jnp.int32(0),
+                                       key, jnp.zeros((n_arr,), x.dtype), t))
+        return t, (h.sum() + late, (k, odd, small, short, g, kk))
+    return item
+
+
+_KERNEL = sys.modules["tallymap.backends.kernel.kernel"]     # (the package's own name `kernel` is a function)
+
+
+@case("[sched] pool == step BITWISE: more items than slots, n_active, max_steps, records, value / jvp / grad", ["auto"])
+def _(b):
+    n = 5000
+    xs, keys = jnp.linspace(0.5, 1.5, n).astype(F), jax.random.split(jax.random.PRNGKey(4), n)
+    o = {"E": tm.Sum((NB,), F, fixed_point=True), "C": tm.Sum((NB,), jnp.int32),
+         "r": tm.Records({"v": F, "k": jnp.int32, "s": jnp.int32}, capacity=1 << 15)}
+    loss = lambda r: jnp.sum(r.outputs["E"] * TAB) + jnp.sum(r.outputs["r"]["v"]) + jnp.sum(r.per_item[0])
+    for a, keyed, cap, slots in ((3, True, None, 512), (40, True, None, 100), (3, False, None, 512), (3, True, 9, 512),
+                                 (3, True, None, 1 << 20)):
+        R = {}
+        for s in ("step", "pool"):
+            with patched(_KERNEL, POOL_SLOTS=slots):
+                _D.KERNELS.clear()
+                f = tm.vmap(pool_item(a, keyed), outputs=o, in_axes=(0, 0, None), backend=b, schedule=s, max_steps=cap)
+                R[s] = [jax.jit(lambda m, f=f: f(xs, keys, TAB, n_active=m))(jnp.int32(m)) for m in (0, 1, 1234, n)]
+                R[s].append(jax.jit(lambda x, f=f: jax.jvp(lambda q: loss(f(q, keys, TAB)), (x,), (x,)))(xs))
+                ran = {k["schedule"] for k in _D.KERNELS}
+                if cap is None:
+                    R[s].append(jax.jit(jax.grad(lambda x, f=f: loss(f(x, keys, TAB))))(xs))
+                    adj = {k["schedule"] for k in _D.KERNELS if "vjp" in k["tag"]}
+                    if "pool" in adj or not adj:
+                        raise Fail(f"the adjoint ran {adj}")
+            if ran != {s if GPU else "step"}:
+                raise Fail(f"instrument: schedule {s} ran {ran}")
+        what = f"carry {a}, keyed {keyed}, max_steps {cap}, slots {slots}"
+        same(R["pool"], R["step"], what)
+        r = R["step"][3]
+        if not bool((np.asarray(r.per_item[1][0]) == 0).any()) or int(r.stats["appended"]["r"]) < n:
+            raise Fail(f"instrument: {what}: no zero-step item, or too few records")
+    return "5 programs, n_active 0 / 1 / 1234 / all"
+
+
+@case("[sched] pool: with spawn it raises; group_key wants an integer scalar; call_memory states the pool")
+def _(b):
+    for f, err, say in (
+            (lambda: tm.vmap(lambda t, x: t, outputs={"Q": tm.Sum((NB,), F)}, spawn=tm.Queue(8), backend=b,
+                             schedule="pool"), ValueError, "spawn"),
+            (lambda: tm.group_key(jnp.float32(1.0)), TypeError, "integer scalar"),
+            (lambda: tm.group_key(jnp.zeros(3, jnp.int32)), TypeError, "integer scalar")):
+        try:
+            f()
+        except err as e:
+            if say not in str(e):
+                raise Fail(f"wrong message: {e}") from None
+        else:
+            raise Fail(f"{say}: did not raise")
+    o = [tm.Sum((NB,), F)]
+    for plat, want in (("gpu", _KERNEL.POOL_BYTES if b == "auto" else 0), ("cpu", 0)):
+        d = tm.call_memory(o, b, platform=plat, schedule="pool") - tm.call_memory(o, b, platform=plat)
+        if d != want:
+            raise Fail(f"call_memory on {plat}: the pool adds {d}, want {want}")
+    f = tm.vmap(lambda t, x: t.add("Q", tm.group_key(x), 1.0), outputs={"Q": tm.Sum((NB,), F)}, backend=b)
+    if np.asarray(f(jnp.arange(NB)).outputs["Q"]).tolist() != [1.0] * NB:
+        raise Fail("group_key is not the identity")
+    slots = sys.modules["tallymap.backends.kernel"].pool_slots
+    m = slots(10 ** 7, 10 ** 6)                              # (1 MB per slot: what fits, a power of two)
+    if slots(37, 200) != 37 or m & (m - 1) or not 0 < m * 10 ** 6 <= _KERNEL.POOL_BYTES or slots(9, 1 << 40) != 1:
+        raise Fail(f"slots: {slots(37, 200)}, {m}, {slots(9, 1 << 40)}")
+    if b != "auto" or not GPU:
+        return "no pool here"
+    n = 1 << 21
+    mem = {}
+    for s in ("step", "pool"):                               # (the compiled call's temporaries: the pool is among them)
+        g = tm.vmap(zero_step_item(40), outputs={"C": tm.Sum((NB,), jnp.int32)}, schedule=s)
+        a = jax.ShapeDtypeStruct((n,), F), jax.ShapeDtypeStruct((n, 2), jnp.uint32)
+        mem[s] = jax.jit(g).lower(*a).compile().memory_analysis().temp_size_in_bytes
+    more = mem["pool"] - mem["step"]
+    if not 0 < more <= _KERNEL.POOL_BYTES + (1 << 20):
+        raise Fail(f"the pool holds {more} bytes, stated {_KERNEL.POOL_BYTES}")
+    return f"the pool holds {more} bytes, stated {_KERNEL.POOL_BYTES}"
+
+
 @case("[sched] the step schedule's time for a 16 / 64 / 256 / 512 float carry, 32 steps: in place, not rebuilt (cuda)",
       ["auto"])
 def _(b):
@@ -377,7 +475,7 @@ def _(b):
     try:
         tm.vmap(mk_walk(False), outputs=outs1(b, False), in_axes=AX1, backend=b, schedule="steps")
     except ValueError as e:
-        if "'item' or 'step'" not in str(e):
+        if "'item', 'step' or 'pool'" not in str(e):
             raise Fail(f"bad schedule value: {e}") from None
     else:
         raise Fail("schedule='steps' was accepted")

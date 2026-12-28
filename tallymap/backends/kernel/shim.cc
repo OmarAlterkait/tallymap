@@ -8,6 +8,8 @@
 //   sj_post  (optional, flags & 2)  scratch accumulator -> output conversion
 // on XLA's stream.  Every kernel takes (by-value struct of all buffer pointers: args first, then results; i64 n_items).
 // n_items is a RUNTIME argument (one cubin for every N).  flags & 4: grid not capped by n_items (spawn).
+// flags & 8: schedule='pool' (kernel.py POOL): sj_main is one round over a pool of live items, and pool_rounds below
+// launches rounds until every item has ended, with sj_count / sj_order and one host read between two of them.
 //
 // Only the CUDA driver API is used, resolved with dlopen("libcuda.so.1"), so this file needs no CUDA
 // headers and builds with a plain host C++17 compiler against jax.ffi.include_dir().
@@ -54,6 +56,9 @@ struct Drv {
   CUresult (*Occupancy)(int*, CUfunction, int, size_t) = nullptr;
   CUresult (*DeviceGetAttribute)(int*, int, CUdevice) = nullptr;
   CUresult (*GetErrorString)(CUresult, const char**) = nullptr;
+  CUresult (*StreamSynchronize)(cudaStream_t) = nullptr;
+  CUresult (*MemcpyDtoH)(void*, CUdeviceptr, size_t) = nullptr;
+  CUresult (*MemcpyHtoD)(CUdeviceptr, const void*, size_t) = nullptr;
   CUresult (*FuncGetAttribute)(int*, int, CUfunction) = nullptr;   // optional: only for the out-of-memory message
 };
 
@@ -73,7 +78,9 @@ Drv& drv() {
               sym(h, "cuModuleLoadData", d.ModuleLoadData) && sym(h, "cuModuleGetFunction", d.ModuleGetFunction) &&
               sym(h, "cuLaunchKernel", d.LaunchKernel) && sym(h, "cuMemsetD8Async", d.MemsetD8Async) &&
               sym(h, "cuOccupancyMaxActiveBlocksPerMultiprocessor", d.Occupancy) &&
-              sym(h, "cuDeviceGetAttribute", d.DeviceGetAttribute) && sym(h, "cuGetErrorString", d.GetErrorString);
+              sym(h, "cuDeviceGetAttribute", d.DeviceGetAttribute) && sym(h, "cuGetErrorString", d.GetErrorString) &&
+              sym(h, "cuStreamSynchronize", d.StreamSynchronize) && sym(h, "cuMemcpyDtoH_v2", d.MemcpyDtoH) &&
+              sym(h, "cuMemcpyHtoD_v2", d.MemcpyHtoD);
     if (!ok) { d.err = "missing CUDA driver symbol"; return; }
     sym(h, "cuFuncGetAttribute", d.FuncGetAttribute);
     d.ok = true;
@@ -89,7 +96,7 @@ std::string cuerr(CUresult r) {
 
 struct Loaded {
   CUmodule mod = nullptr;
-  CUfunction main = nullptr, prep = nullptr, post = nullptr;
+  CUfunction main = nullptr, prep = nullptr, post = nullptr, count = nullptr, order = nullptr;
   int sms = 0, occ = 0;
   int regs = -1, local = -1, shared = -1, per_sm = 0, block = 0;   // sj_main's resources (tallymap_kernel_info)
 };
@@ -128,6 +135,49 @@ struct Entry {
 
 std::mutex g_mu;
 std::unordered_map<int64_t, Entry> g_reg;
+
+struct Round { long long started, steps; int32_t slots, live, run, pad; };   // kernel.py POOL: SjRound
+
+// schedule='pool': rounds until every item has ended.  group, count: the pool's buffers (the slots' groups, u32
+// counts[groups + 1], the last one the free slots').  "" or the error.  The host waits for the stream once a round.
+std::string pool_rounds(const Loaded& L, SjParams& P, long long n_items, int slots, CUdeviceptr count, int groups,
+                        int block, cudaStream_t stream, const std::string& note) {
+  Drv& d = drv();
+  Round R = {0, 1, slots, 0, 0, 0};
+  void* kp[] = {&P, &n_items, &R};
+  const size_t bytes = sizeof(uint32_t) * (groups + 1);
+  std::vector<uint32_t> c(groups + 1);
+  // nothing left to start and few items live: each runs to its end in one last round, so an item far longer than the
+  // others costs no round per step.  Few: a quarter of the threads the card holds.
+  const long long few = (long long)L.sms * L.occ * block / 4;
+  const int grid = L.sms * 4;
+  CUresult r;
+  for (;;) {
+    const long long left = n_items - R.started;
+    const int fresh = (int)(left < slots - R.live ? left : slots - R.live);
+    R.run = R.live + fresh;
+    if (R.run == 0) return "";
+    if (left == fresh && R.run <= few) R.steps = INT64_MAX;
+    r = d.LaunchKernel(L.main, (unsigned)((R.run + block - 1) / block), 1, 1, block, 1, 1, 0, stream, kp, nullptr);
+    if (r) return launch_err("sj_main", r, L.main, L.sms, note);
+    if (R.steps != 1) return "";
+    if ((r = d.MemsetD8Async(count, 0, bytes, stream)) ||
+        (r = d.LaunchKernel(L.count, grid, 1, 1, 256, 1, 1, 0, stream, kp, nullptr)) ||
+        (r = d.StreamSynchronize(stream)) || (r = d.MemcpyDtoH(c.data(), count, bytes)))
+      return "sj_count: " + cuerr(r);
+    R.started += fresh;
+    uint32_t at = 0;
+    for (int j = 0; j <= groups; ++j) {       // counts -> first places; the free slots' is the live items' number
+      const uint32_t n = c[j];
+      c[j] = at;
+      at += n;
+    }
+    R.live = (int32_t)c[groups];
+    if ((r = d.MemcpyHtoD(count, c.data(), bytes)) ||
+        (r = d.LaunchKernel(L.order, grid, 1, 1, 256, 1, 1, 0, stream, kp, nullptr)))
+      return "sj_order: " + cuerr(r);
+  }
+}
 
 }  // namespace
 
@@ -180,6 +230,9 @@ static ffi::Error SjLaunchImpl(cudaStream_t stream, ffi::RemainingArgs args, ffi
       if (r) return ffi::Error(ffi::ErrorCode::kInternal, "sj_main: " + cuerr(r));
       if (flags & 1) { r = d.ModuleGetFunction(&n.prep, n.mod, "sj_prep"); if (r) return ffi::Error(ffi::ErrorCode::kInternal, cuerr(r)); }
       if (flags & 2) { r = d.ModuleGetFunction(&n.post, n.mod, "sj_post"); if (r) return ffi::Error(ffi::ErrorCode::kInternal, cuerr(r)); }
+      if ((flags & 8) && ((r = d.ModuleGetFunction(&n.count, n.mod, "sj_count")) ||
+                          (r = d.ModuleGetFunction(&n.order, n.mod, "sj_order"))))
+        return ffi::Error(ffi::ErrorCode::kInternal, cuerr(r));
       // every query is checked: a failed one left sms / occ at 0 and the launch ran a silent 1-block grid
       CUdevice dev;
       auto q = [](CUresult rr, const char* what) {
@@ -232,12 +285,21 @@ static ffi::Error SjLaunchImpl(cudaStream_t stream, ffi::RemainingArgs args, ffi
     r = d.LaunchKernel(L.prep, aux_grid, 1, 1, 256, 1, 1, 0, stream, kp, nullptr);
     if (r) return ffi::Error(ffi::ErrorCode::kInternal, launch_err("sj_prep", r, L.prep, L.sms, note));
   }
-  long long g = (long long)L.sms * L.occ;
-  long long need = (n_items + block - 1) / block;
-  if (g > need && !(flags & 4)) g = need;
-  if (g < 1) g = 1;
-  r = d.LaunchKernel(L.main, (unsigned)g, 1, 1, block, 1, 1, 0, stream, kp, nullptr);
-  if (r) return ffi::Error(ffi::ErrorCode::kInternal, launch_err("sj_main", r, L.main, L.sms, note));
+  if (flags & 8) {                       // (the last results: the slots' state, groups, order, the groups' counts)
+    auto b = rets.get<ffi::AnyBuffer>(nr - 3), c = rets.get<ffi::AnyBuffer>(nr - 1);
+    if (!b.has_value()) return b.error();
+    if (!c.has_value()) return c.error();
+    const std::string e = pool_rounds(L, P, nn, (int)((*b)->size_bytes() / 4), (CUdeviceptr)(*c)->untyped_data(),
+                                      (int)((*c)->size_bytes() / 4) - 1, block, stream, note);
+    if (!e.empty()) return ffi::Error(ffi::ErrorCode::kInternal, e);
+  } else {
+    long long g = (long long)L.sms * L.occ;
+    long long need = (n_items + block - 1) / block;
+    if (g > need && !(flags & 4)) g = need;
+    if (g < 1) g = 1;
+    r = d.LaunchKernel(L.main, (unsigned)g, 1, 1, block, 1, 1, 0, stream, kp, nullptr);
+    if (r) return ffi::Error(ffi::ErrorCode::kInternal, launch_err("sj_main", r, L.main, L.sms, note));
+  }
   if (flags & 2) {
     r = d.LaunchKernel(L.post, aux_grid, 1, 1, 256, 1, 1, 0, stream, kp, nullptr);
     if (r) return ffi::Error(ffi::ErrorCode::kInternal, launch_err("sj_post", r, L.post, L.sms, note));
