@@ -7,7 +7,7 @@ primitives by `backends/kernel/canon.py` before emission; `tally` = tallymap's o
 Any other primitive raises `tm.UnsupportedError` on cuda; the xla backend runs every JAX
 primitive.
 
-151 names (129 rules, 19 canonicalised).
+152 names (129 rules, 19 canonicalised).
 
 | primitive | how |
 |---|---|
@@ -153,6 +153,7 @@ primitive.
 | `sub` | rule |
 | `tallymap_claim` | tally |
 | `tallymap_emit` | tally |
+| `tallymap_group` | tally |
 | `tallymap_spawn` | tally |
 | `tallymap_uninit` | rule |
 | `tan` | rule |

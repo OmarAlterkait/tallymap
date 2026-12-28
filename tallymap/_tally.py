@@ -1,4 +1,4 @@
-"""The two primitives an item function may use, and the Tally object that carries them.
+"""The primitives an item function may use, and the Tally object that carries them.
 
     emit_p (tally[*L, S], idx[*I] int32, val[*L, *I]) -> tally'      tally'[..., idx] += val; OOB/negative dropped
                                                                      (as JAX's scatter does, and counted in
@@ -174,6 +174,37 @@ def _claim_batch(args, dims, *, r):
 
 ad.primitive_jvps[claim_p] = _claim_jvp
 register_batcher(claim_p, _claim_batch)
+
+
+# ----------------------------------------------------------------------------------------------- group_p
+# group_p(k:int[]) -> k   (tallymap.group_key: the identity; the kernel backend's pool schedule reads the item's group)
+group_p = Primitive("tallymap_group")
+
+
+def _group_batch(args, dims):
+    return args[0], dims[0]          # (jax.vmap inside an item: its lanes are one item, so they state no group)
+
+
+group_p.def_impl(lambda k: k)
+group_p.def_abstract_eval(lambda k: ShapedArray(k.shape, k.dtype))
+mlir.register_lowering(group_p, lambda ctx, k: [k])
+ad.primitive_jvps[group_p] = lambda p, t: (group_p.bind(p[0]), _zero_like(p[0]))
+register_batcher(group_p, _group_batch)
+
+
+def group_key(k):
+    """State the item's group for its next loop step, and return ``k`` unchanged: under ``schedule="pool"`` the items
+    whose next steps have the same group are stepped side by side, so the threads of a warp do like work.  Use the
+    returned value where ``k`` was used:
+
+        cell = tm.group_key(cell)          # in the loop's body: the next step's work depends on the cell
+
+    k: an integer scalar; its low 10 bits are used.  It changes the speed only, never a result; every other schedule,
+    the CPU and backend='xla' ignore it.  Without it the pool runs ungrouped."""
+    k = jnp.asarray(k)
+    if k.shape != () or not jnp.issubdtype(k.dtype, jnp.integer):
+        raise TypeError(f"tallymap.group_key: the group must be an integer scalar, got {k.dtype}{list(k.shape)}")
+    return group_p.bind(k)
 
 
 # ----------------------------------------------------------------------------------------------- Tally

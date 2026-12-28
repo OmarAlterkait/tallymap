@@ -25,10 +25,11 @@ tm.vmap(item)                     _api.py        user contract: Tally, Sum, Queu
   dependency nothing can eliminate, plus a dense meaning: `jax.vmap(item)` followed by a sum IS the definition
   (`tm.reference`), so JAX's own rules define every transformation's answer. Write-only, linear use is checked on
   the jaxpr (`TallyError`).
-- **No init / step / done.** The emitter finds the item's loops itself. Two schedules: `'item'` (default: a thread
-  runs a whole item) and `'step'` (a thread is refilled at loop-step granularity). Neither wins everywhere: the
-  step schedule is up to 1.7x faster on divergent items on a 2080 Ti and 3.0x slower on LUCiD's forward, so it is
-  an option and the default never splits the item.
+- **No init / step / done.** The emitter finds the item's loops itself. Three schedules: `'item'` (default: a thread
+  runs a whole item), `'step'` (a thread is refilled at loop-step granularity) and `'pool'` (the live items wait in
+  global memory and are stepped sorted by the group each states with `tm.group_key`; for costly divergent
+  steps). None wins everywhere: the step schedule is up to 1.7x faster on divergent items on a 2080 Ti and 3.0x
+  slower on LUCiD's forward, so it is an option and the default never splits the item.
 - **Resource limits poison, never truncate silently.** An item that hits `max_steps` or a child the `Queue`
   drops makes every float tally NaN, with the count in `Result.stats`. Out-of-range emits are dropped, as JAX's
   scatter drops them, and counted.

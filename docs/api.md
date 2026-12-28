@@ -23,7 +23,7 @@ Maps `fn(tally, *args) -> tally | (tally, y)` over the leading axis of the mappe
 | option | values |
 |---|---|
 | `cuda_math` | `'approx'` (default) \| `'ieee'` \| `'fast'`: CUDA float32 division and sqrt |
-| `schedule` | `'item'` (default) \| `'step'`: CUDA refills a thread per item or per loop step |
+| `schedule` | `'item'` (default) \| `'step'`: CUDA refills a thread per item or per loop step \| `'pool'`: the live items wait in global memory, each launch moves every one by one step, sorted by `group_key`. For costly, divergent steps; slower for cheap ones, and a plain float `Sum` rounds more (`docs/design_notes.md`). The CPU and a reverse-mode adjoint run `'step'` for `'pool'`; with `spawn` it raises |
 | `xla_batch_size` | xla backend: items per batch (default 2^18) |
 | `rev_checkpoints` | reverse mode: states per checkpoint buffer; `'auto'` (default; the same as unset) or an int |
 | `rev_stats` | reverse through spawn: report the tree adjoint's stats in `diagnostics()['reverse']` (default off) |
@@ -40,6 +40,12 @@ A summed output. `fixed_point=True` with float32 is exact: each bin is the corre
 value emitted into it, in any order (`scale` unused). With another dtype it is fixed point at `scale`. A 64-bit
 dtype needs `jax_enable_x64`. A fixed-point bin past its dtype is NaN (float) or saturated (integer), counted in
 `stats['fixed_point_overflow']`.
+
+### `group_key(k)`
+
+Returns the integer scalar `k` unchanged and states it as the item's group for its next loop step: with
+`schedule='pool'` on a CUDA GPU, items of one group are stepped side by side (the low 10 bits count). It changes the
+speed only; without it the pool is not sorted, and everything else ignores it. Use the returned value.
 
 ### `Queue(capacity)`
 
@@ -113,10 +119,11 @@ The tuple of JAX versions the test suite runs on.
 ## Memory
 
 All take `backend` (`'auto'` \| `'xla'`), `derivative` (None / `'forward'` \| `'jvp'` \| `'vjp'` \| `'grad'`),
-`platform` (`'gpu'` \| `'cpu'`, default JAX's default backend), `x64` (default the current setting) and `batch`
-(members of a `jax.vmap` of the call that run one launch each). They bound the outputs' memory only, not the items'.
+`platform` (`'gpu'` \| `'cpu'`, default JAX's default backend), `x64` (default the current setting), `batch`
+(members of a `jax.vmap` of the call that run one launch each) and `schedule` (the call's option: `'pool'` adds its
+pool's bound, 256 MiB, on a GPU). They bound the outputs' memory and that pool, not the items' other memory.
 
-### `output_memory(output, backend='auto', derivative=None, *, cells=None, platform=None, x64=None, batch=1)`
+### `output_memory(output, backend='auto', derivative=None, *, cells=None, platform=None, x64=None, batch=1, schedule=None)`
 
 `OutputMemory(per_cell, fixed)`: the call's peak memory for one output (a `Sum`, a `Records` or a shape) is at most
 `per_cell * cells + fixed` for every cell count up to `cells` (default: the output's own size).
@@ -125,15 +132,15 @@ All take `backend` (`'auto'` \| `'xla'`), `derivative` (None / `'forward'` \| `'
 
 `.total(cells)` gives the bytes at `cells` cells.
 
-### `cell_bytes(output, backend='auto', derivative=None, *, cells=None, platform=None, x64=None, batch=1)`
+### `cell_bytes(output, backend='auto', derivative=None, *, cells=None, platform=None, x64=None, batch=1, schedule=None)`
 
 `output_memory(...).total(cells) / cells`.
 
-### `max_cells(output, backend='auto', derivative=None, *, memory=None, platform=None, x64=None, batch=1)`
+### `max_cells(output, backend='auto', derivative=None, *, memory=None, platform=None, x64=None, batch=1, schedule=None)`
 
 The largest cell count of one output: 2^31 - 1, and with `memory=` (bytes) the largest count that fits it.
 
-### `call_memory(outputs, backend='auto', derivative=None, *, platform=None, x64=None, batch=1)`
+### `call_memory(outputs, backend='auto', derivative=None, *, platform=None, x64=None, batch=1, schedule=None)`
 
 Bytes the outputs of one call hold while it runs (an `outputs=` dict or a list).
 
