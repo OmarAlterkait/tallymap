@@ -3715,6 +3715,29 @@ def _(b):
         C._NVRTC[:], C._IDENT[:], C._OLD[:] = saved
 
 
+@case("tm.fma: a*b + c rounded once")
+def _(b):
+    from fractions import Fraction
+    if not jax.config.jax_enable_x64:
+        raises(TypeError, lambda: tm.fma(1.0, 2.0, 3.0), "x64")
+        return "refused without x64"
+    rng = np.random.default_rng(3)
+    n = 4096
+    x, y = (rng.uniform(1, 2, n) * 2.0 ** rng.integers(-60, 60, n) * rng.choice([-1, 1], n) for _ in range(2))
+    z = -x * y * (1 + rng.integers(-4, 5, n) * 2.0 ** rng.integers(-54, 3, n))              # near-cancellation
+    want = np.array([float(Fraction(p) * Fraction(q) + Fraction(r)) for p, q, r in zip(x, y, z)])
+    if (x * y + z == want).mean() > 0.9:
+        raise Fail("the cases do not tell one rounding from two")
+    args = tuple(map(jnp.asarray, (x, y, z)))
+    got = np.asarray(V(lambda t, p, q, r: (t.add("Q", 0, 1.0), tm.fma(p, q, r)), b)(*args).per_item)
+    for what, g in (("item", got), ("outside", np.asarray(jax.jit(tm.fma)(*args)))):
+        if not np.array_equal(g, want):
+            raise Fail(f"{what}: {int((g != want).sum())} of {n} differ from the exact result")
+    _, d = jax.jvp(tm.fma, args, tuple(jnp.ones(n) for _ in range(3)))
+    close(d, x + y + 1, rtol=1e-15, atol=0, what="jvp")
+    return f"{n} equal to exact rational arithmetic, in an item and outside; two roundings are wrong in {int((x * y + z != want).sum())}"
+
+
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",
       jax.devices()[0].device_kind)
 for n, b, m in RES:
