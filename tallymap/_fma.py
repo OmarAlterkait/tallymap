@@ -2,9 +2,10 @@
 
 XLA has no such operation and may or may not fuse a multiply and an add on its own.  On a CUDA GPU this is one
 instruction (__fma_rn), in the CPU kernel the C function.  Under XLA (backend="xla", or a call outside tm.vmap) it is
-computed from ordinary float64 operations with the algorithm of Boldo and Melquiond, "Emulation of FMA and correctly rounded sums: proved algorithms using rounding to
-odd", IEEE Trans. Comp. 57(4), 2008.  All give the same bits while |a|, |b| < 2^996, a*b does not overflow and its
-error term is not below the normal range (|a*b| > 2^-969, or a*b = 0); outside that only the kernels are right.
+computed from ordinary float64 operations with the algorithm of Boldo and Melquiond, "Emulation of FMA and correctly
+rounded sums: proved algorithms using rounding to odd", IEEE Trans. Comp. 57(4), 2008.  All give the same bits while
+|a|, |b| < 2^996, a*b does not overflow and its error term is not below the normal range (|a*b| > 2^-969, or a*b = 0);
+outside that only the kernels are right.
 """
 import jax.numpy as jnp
 import numpy as np
