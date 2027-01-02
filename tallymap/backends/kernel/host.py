@@ -79,6 +79,7 @@ static inline unsigned __umulhi(unsigned a, unsigned b) { return (unsigned)(((un
 static inline int __mulhi(int a, int b) { return (int)(((long long)a * b) >> 32); }
 static inline unsigned long long __umul64hi(unsigned long long a, unsigned long long b) { return (unsigned long long)(((unsigned __int128)a * b) >> 64); }
 static inline long long __mul64hi(long long a, long long b) { return (long long)(((__int128)a * b) >> 64); }
+static inline double __fma_rn(double a, double b, double c) { return __builtin_fma(a, b, c); }
 template <class T> static inline T __ldg(const T* p) { return *p; }
 struct float2 { float x, y; };
 struct double2 { double x, y; };

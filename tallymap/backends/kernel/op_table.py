@@ -325,6 +325,10 @@ def b_select_n(em, a, ts, t, p, vals):
     return e
 
 
+def b_fma(em, a, ts, t, p, vals):
+    return f"__fma_rn({a[0]}, {a[1]}, {a[2]})"
+
+
 def b_pow(em, a, ts, t, p, vals):
     if t == "float":
         y = a[1] if ts[1] == "float" else f"((float)({a[1]}))"
@@ -409,6 +413,7 @@ EW = {
     "shift_right_arithmetic": b_shra, "population_count": b_popc, "clz": b_clz,
     "select_n": b_select_n, "convert_element_type": b_convert,
     "bitcast_convert_type": b_bitcast, "reduce_precision": b_reduce_precision,
+    "tm_fma": b_fma,                # tm.fma (_fma.py)
 }
 
 

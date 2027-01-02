@@ -86,6 +86,11 @@ An item's write-only outputs; every method returns a new Tally, and the old one 
 - `t.spawn(child, when=True)`: append a child item (needs `spawn=Queue(...)`).
 - `t.append(name, values, when=True)`: append one record `{field: value}` to a `Records` output.
 
+### `fma(a, b, c)`
+
+`a*b + c` rounded once, for float64 (needs `jax_enable_x64`). One instruction in the kernel backend; the same bits under
+XLA within the range named in `tallymap/_fma.py`.
+
 ### `reference(fn, *, outputs, in_axes=0, max_steps=None)`
 
 The dense meaning of a `vmap` function: `jax.vmap` with real per-item tally arrays, summed. O(N x output size)

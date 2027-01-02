@@ -16,6 +16,8 @@ the API. The release policy for JAX versions is in `docs/maintenance.md`.
   of very many emits per cell rounds more (`docs/design_notes.md`). An adjoint and the CPU run `'step'`; with `spawn`
   it raises.
 - `tm.output_memory`, `cell_bytes`, `max_cells` and `call_memory` take `schedule=`: `'pool'` adds its pool's bound.
+- `tm.fma(a, b, c)`: a*b + c rounded once, for float64. One instruction on a CUDA GPU, the C function in the CPU kernel,
+  and under XLA an emulation with the same bits. For ports of programs that were compiled with fused multiply-adds.
 
 ## 0.9.7 - 2026-12-24
 

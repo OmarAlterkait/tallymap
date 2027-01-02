@@ -14,6 +14,7 @@ NOT_IN_JAX_EXTEND = {
     "remat2": "jax.checkpoint (0.5.3 name; re-exported only on newer JAX)",
     "call_hi_primitive": "a hijax primitive (JAX >= 0.12, e.g. searchsorted), inlined as its expansion",
     "platform_index": "lax.platform_dependent", "optimization_barrier": "lax.optimization_barrier",
+    "tm_fma": "tm.fma, tallymap's own primitive (_fma.py)",
     # array / RNG internals
     "copy_p": "lax copy (older name)", "empty": "lax.empty (older name)", "empty2": "lax.empty (0.5.3)",
     "expand_dims": "lax.expand_dims as a primitive (some versions)", "split": "lax.split (not re-exported)",
