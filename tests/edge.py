@@ -3735,7 +3735,8 @@ def _(b):
             raise Fail(f"{what}: {int((g != want).sum())} of {n} differ from the exact result")
     _, d = jax.jvp(tm.fma, args, tuple(jnp.ones(n) for _ in range(3)))
     close(d, x + y + 1, rtol=1e-15, atol=0, what="jvp")
-    return f"{n} equal to exact rational arithmetic, in an item and outside; two roundings are wrong in {int((x * y + z != want).sum())}"
+    twice = int((x * y + z != want).sum())
+    return f"{n} equal to exact rational arithmetic, in an item and outside; two roundings are wrong in {twice}"
 
 
 print("\n================ SUMMARY", jax.__version__, "x64" if jax.config.jax_enable_x64 else "",
